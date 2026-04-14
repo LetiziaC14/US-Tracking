@@ -6,8 +6,8 @@ import math
 import sys
 
 # --- PARAMETRI DI CONFIGURAZIONE ---
-VIDEO_PATH = 'scansione_eco.avi'
-CSV_PATH = 'dati_allineati_finali.csv'
+VIDEO_PATH = 'C:\\Users\\letiz\\Documents\\Huvant\\US-Tracking\\scansione_eco.avi'
+CSV_PATH = 'C:\\Users\\letiz\\Documents\\Huvant\\US-Tracking\\dati_allineati_finali.csv'
 
 # Ottimizzazione
 SOGLIA_PIXEL = 0.08     # Filtro rumore nero (0-1)
