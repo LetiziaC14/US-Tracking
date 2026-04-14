@@ -26,7 +26,7 @@ unsigned long acqStartTime = 0;
 bool lastBtnState = HIGH;
 unsigned long lastDebounceTime = 0;
 unsigned long lastUpdate = 0;
-#define UPDATE_INTERVAL_MS 150
+#define UPDATE_INTERVAL_MS 40
 
 float offsetPitch = 0, offsetRoll = 0, offsetYaw = 0;
 bool wifiConnected = false;
