@@ -28,7 +28,7 @@ L'obiettivo è creare una corrispondenza temporale precisa e affidabile tra i du
   * Il Modulo Video è connesso all'ecografo tramite un cavo RCA singolo (video composito giallo) e al PC di elaborazione tramite porta USB.
 
 
-# ⚙️ Architettura Software (Pipeline Python)
+## ⚙️ Architettura Software (Pipeline Python)
 Il lato PC è gestito da una pipeline modulare scritta in Python, progettata per l'elaborazione dei dati grezzi, l'applicazione dell'Intelligenza Artificiale e la generazione dell'ambiente 3D finale. Il sistema è governato centralmente da un file `configs/config.yaml`.
 
 La pipeline si divide in 4 moduli principali:
