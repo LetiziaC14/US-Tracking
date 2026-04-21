@@ -38,7 +38,7 @@ La pipeline si divide in 4 moduli principali:
 4. **Rendering 3D (`visualization.py`):** Unisce la traiettoria spaziale (Odometria) con le maschere predittive dell'AI utilizzando `PyVista`. Mappa ogni frame bidimensionale segmentato lungo il percorso 3D calcolato, generando la ricostruzione volumetrica finale.
 
 ---
-## Esecuzione
+## 💻 Esecuzione
 L'intera pipeline viene gestita da riga di comando. Prima di iniziare, assicurati di aver aperto il terminale e di esserti posizionato nella cartella principale del progetto (`US-Tracking/`).
 
 ```bash
