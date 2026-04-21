@@ -1,0 +1,67 @@
+# ==========================================
+# Configurazione Pipeline Ecografo + IMU
+# ==========================================
+
+project:
+  name: "Eco_IMU_Fusion"
+  version: "1.0"
+
+# 1. Acquisizione Rete (da ESP32 via UDP)
+# ------------------------------------------
+acquisition:
+  host: "0.0.0.0"      
+  port: 4210           
+  camera_index: 1    # Tempo massimo di attesa per lo START prima di interrompere
+
+# 2. Parametri di Acquisizione e Sincronizzazione
+# ------------------------------------------
+sync:
+  # Poiché hai confermato che IMU ed ecografo viaggiano alla stessa frequenza
+  frequency_hz: 30
+  tolerance_ms: 5.0      # Tolleranza massima per l'allineamento temporale
+
+# 3. Parametri Odometria (IMU Arduino)
+# ------------------------------------------
+odometry:
+  distanza_totale_mm: 240.0
+  usa_offset_iniziale: true
+  rimuovi_bias_medio_pitch: false
+  compensa_deriva_yaw: true
+
+# 4. Parametri Modello di Segmentazione
+# ------------------------------------------
+segmentation:
+  # Inserisci qui il path corretto per la tua macchina
+  weights_path: "models/segmentation_weights.pth"
+  image_size: 512                   # La risoluzione (512x512) usata nel tuo USDataset
+  device: "cpu"
+  manual_crop: true 
+  crop_roi: null
+
+# 5. Visualizzazione e Rendering 3D
+# ------------------------------------------
+visualization:
+  # Filtri e Smoothing
+  window_angle: 31
+  window_pos: 21
+  ema_alpha_angle: 0.35
+  ema_alpha_pos: 0.45
+  step_frame: 2
+  max_angle_step_deg: 4.0
+  trim_edges: 8
+  
+  # Gestione Rollio
+  no_roll: false
+  roll_gain: 0.45
+  roll_max_abs_deg: 18.0
+  roll_baseline_frames: 20
+  
+  # Parametri Grafici
+  mm_per_pixel_x: 0.10
+  mm_per_pixel_z: 0.10
+  frame_size_gain: 1.0
+  mesh_opacity: 0.85
+  frame_glob: "*_pred_mask.png"
+  
+  # Orchestrazione
+  off_screen_rendering: false

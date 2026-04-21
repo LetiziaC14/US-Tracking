@@ -1,0 +1,21 @@
+# ==========================================
+# Dipendenze Progetto: Eco_IMU_Fusion
+# ==========================================
+
+# --- Core, Dati e Configurazione ---
+numpy>=1.21.0
+pandas>=1.5.0
+PyYAML>=6.0
+
+# --- Computer Vision ---
+opencv-python>=4.6.0
+Pillow>=9.0.0
+
+# --- Visualizzazione 3D ---
+pyvista>=0.38.0
+
+# --- Deep Learning (AI) ---
+# NOTA: Per il supporto GPU (CUDA), installare PyTorch tramite il comando ufficiale
+torch>=2.0.0
+torchvision>=0.15.0
+segmentation-models-pytorch>=0.3.3

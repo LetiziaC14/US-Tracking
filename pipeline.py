@@ -1,0 +1,116 @@
+import argparse
+import logging
+import sys
+import yaml
+from pathlib import Path
+
+# =====================================================================
+# 1. RISOLUZIONE DEL PERCORSO ROOT
+# =====================================================================
+# Calcola il percorso assoluto della cartella che contiene questo script
+ROOT_DIR = Path(__file__).resolve().parent
+
+# Aggiunge la root al PYTHONPATH in modo che Python trovi sempre la cartella 'src'
+if str(ROOT_DIR) not in sys.path:
+    sys.path.append(str(ROOT_DIR))
+
+# =====================================================================
+# 2. IMPORT DEI MODULI DELLA PIPELINE
+# =====================================================================
+from src import acquisition, odometry, segmentation, visualization
+
+# Configurazione globale del logger
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s: %(message)s')
+
+def load_config(config_path: Path) -> dict:
+    """Legge il file YAML e lo converte in un dizionario Python."""
+    if not config_path.exists():
+        raise FileNotFoundError(f"File di configurazione non trovato in: {config_path}")
+    with open(config_path, "r") as file:
+        return yaml.safe_load(file)
+
+def run_pipeline(trial_name: str, skip_acquisition: bool):
+    # Caricamento della configurazione centralizzata
+    config_path = ROOT_DIR / "configs" / "config.yaml"
+    config = load_config(config_path)
+    
+    # Creazione dinamica delle cartelle per la prova corrente
+    base_dir = ROOT_DIR / "data" / "01_raw" / trial_name
+    inter_dir = ROOT_DIR / "data" / "02_intermediate" / trial_name
+    out_dir = ROOT_DIR / "data" / "03_outputs" / trial_name
+    
+    base_dir.mkdir(parents=True, exist_ok=True)
+    inter_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    
+    # Definizione standardizzata dei percorsi dei file
+    imu_csv = base_dir / "dati_sensore.csv"
+    video_file = base_dir / "scansione_eco.avi"
+    odom_csv = inter_dir / "odometria.csv"
+    frames_dir = inter_dir / "segmented_frames"
+    render_img = out_dir / "render_finale_3d.png"
+
+    logging.info(f"=== INIZIO PIPELINE PER: {trial_name} ===")
+
+    try:
+        # FASE 1: Acquisizione Duale (UDP + Video)
+        if not skip_acquisition:
+            logging.info("Apertura flussi video e sensori. In attesa del pulsante ESP32...")
+            acquisition.run_acquisition(
+                output_csv=imu_csv, 
+                output_video=video_file,
+                host=config["acquisition"]["host"], 
+                port=config["acquisition"]["port"],
+                camera_index=config["acquisition"].get("camera_index", 0)
+            )
+        else:
+            logging.info(f"Acquisizione saltata (--skip-acq). Utilizzo i dati esistenti in {base_dir}")
+
+        # FASE 2: Odometria (IMU -> Traiettoria 3D)
+        logging.info("Calcolo odometria in corso...")
+        odometry.calculate_position(
+            imu_file=imu_csv, 
+            output_file=odom_csv, 
+            config=config
+        )
+
+        # FASE 3: AI Segmentazione (Video -> Maschere PNG)
+        logging.info("Estrazione e segmentazione frame AI in corso...")
+        segmentation.run_inference(
+            video_file=video_file, 
+            weights_path=ROOT_DIR / config["segmentation"]["weights_path"], 
+            output_dir=frames_dir, 
+            config=config
+        )
+
+        # FASE 4: Costruzione e Rendering Scena 3D
+        logging.info("Generazione ambiente 3D...")
+        visualization.render_3d(
+            aligned_csv=odom_csv, 
+            frames_dir=frames_dir, 
+            output_image=render_img, 
+            config=config
+        )
+
+        logging.info(f"=== PIPELINE COMPLETATA CON SUCCESSO. Risultati in {out_dir} ===")
+
+    except Exception as e:
+        logging.error(f"Pipeline interrotta a causa di un errore critico: {e}", exc_info=True)
+        sys.exit(1)
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Avvia la pipeline di Sensor Fusion Ecografica")
+    parser.add_argument(
+        "--trial", 
+        type=str, 
+        required=True, 
+        help="Nome univoco della prova (es. scansione_rene_01). Creerà le relative cartelle."
+    )
+    parser.add_argument(
+        "--skip-acq", 
+        action="store_true", 
+        help="Salta la fase di acquisizione dal vivo. Utile per rielaborare dati già acquisiti."
+    )
+    
+    args = parser.parse_args()
+    run_pipeline(args.trial, args.skip_acq)
