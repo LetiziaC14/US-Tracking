@@ -23,7 +23,7 @@ sync:
 # 3. Parametri Odometria (IMU Arduino)
 # ------------------------------------------
 odometry:
-  distanza_totale_mm: 240.0
+  distanza_totale_mm: 200.0
   usa_offset_iniziale: true
   rimuovi_bias_medio_pitch: false
   compensa_deriva_yaw: true
@@ -37,6 +37,22 @@ segmentation:
   device: "cpu"
   manual_crop: true 
   crop_roi: null
+  auto_crop: true
+  auto_crop_sample_frames: 24
+  auto_crop_intensity_ratio: 0.25
+  auto_crop_min_threshold: 5.0
+  auto_crop_margin_px: 8
+  auto_crop_min_size_ratio: 0.25
+  recover_secondary_structure: true
+  recover_target_components: 2
+  recover_class_index: 0
+  recover_prob_threshold: 0.10
+  recover_min_area_px: 120
+  recover_max_area_px: 30000
+  recover_max_aspect_ratio: 4.2
+  recover_border_margin_px: 1
+  recover_open_kernel: 3
+  recover_close_kernel: 5
 
 # 5. Visualizzazione e Rendering 3D
 # ------------------------------------------
@@ -60,8 +76,10 @@ visualization:
   mm_per_pixel_x: 0.10
   mm_per_pixel_z: 0.10
   frame_size_gain: 1.0
-  mesh_opacity: 0.85
-  frame_glob: "*_pred_mask.png"
+  mesh_opacity: 1.0
+  frame_glob: "*_pred_mask_vis.png"
+  components_to_keep: 2
+  min_component_voxels: 0
   
   # Orchestrazione
-  off_screen_rendering: false
+  off_screen_rendering: true

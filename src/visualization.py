@@ -6,6 +6,7 @@ import cv2
 import numpy as np
 import pandas as pd
 import pyvista as pv
+from scipy import ndimage as ndi
 
 # ---------------------------------------------------------
 # FUNZIONI DI UTILITA' MATEMATICA E FILTRAGGIO
@@ -115,6 +116,8 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
     trim_edges = max(0, int(cfg.get("trim_edges", 8)))
     frame_glob = cfg.get("frame_glob", "*_pred_mask.png")
     off_screen = cfg.get("off_screen_rendering", True) # Default True per pipeline
+    components_to_keep = max(1, int(cfg.get("components_to_keep", 2)))
+    min_component_voxels = max(0, int(cfg.get("min_component_voxels", 0)))
 
     # 1. Caricamento CSV
     df = pd.read_csv(aligned_csv)
@@ -141,53 +144,100 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
     if not frame_paths:
         raise FileNotFoundError(f"Nessun frame trovato in {frames_dir} con pattern '{frame_glob}'.")
 
-    # 3. Costruzione Scena 3D
-    # Se off_screen è True, PyVista renderizza in background senza aprire GUI
-    plotter = pv.Plotter(title="Scansione Rene Segmentata", off_screen=off_screen)
-    plotter.add_axes()
+    # 3. Costruzione volume 3D e marching cubes
 
     total_frames = min(len(df), len(frame_paths))
-    
+    sampled_indices = []
+    masks_2d = []
+
     for frame_idx in range(total_frames):
         in_stable_interval = trim_edges <= frame_idx < (total_frames - trim_edges)
+        if frame_idx % max(1, step_frame) != 0 or not in_stable_interval:
+            continue
 
-        if frame_idx % max(1, step_frame) == 0 and in_stable_interval:
-            frame = cv2.imread(str(frame_paths[frame_idx]), cv2.IMREAD_UNCHANGED)
-            if frame is None:
-                continue
+        frame = cv2.imread(str(frame_paths[frame_idx]), cv2.IMREAD_UNCHANGED)
+        if frame is None:
+            continue
 
-            if frame.ndim == 2: frame_rgb = cv2.cvtColor(frame, cv2.COLOR_GRAY2RGB)
-            elif frame.shape[2] == 4: frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGRA2RGB)
-            else: frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            
-            h_px, w_px, _ = frame_rgb.shape
-            width_mm = w_px * mm_per_pixel_x * frame_size_gain
-            height_mm = h_px * mm_per_pixel_z * frame_size_gain
+        # Maschere "vis": foreground = tutto cio' che NON e' sfondo grigio (classe 2).
+        # Questo include sia struttura blu (classe 0) sia rossa (classe 1).
+        # Maschere "raw": foreground su classi 0/1/2; in quel caso consideriamo classe != 2.
+        if frame.ndim == 2:
+            mask_bin = frame != 2
+        else:
+            if frame.shape[2] == 4:
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGRA2RGB)
+            else:
+                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            mask_bin = np.any(frame_rgb != np.array([160, 160, 160], dtype=np.uint8), axis=2)
 
-            tex = pv.Texture(frame_rgb)
-            plane = pv.Plane(
-                center=(0.0, 0.0, 0.0), direction=(0.0, 0.0, 1.0),
-                i_size=width_mm, j_size=height_mm,
-                i_resolution=1, j_resolution=1
-            )
+        if np.any(mask_bin):
+            sampled_indices.append(frame_idx)
+            masks_2d.append(mask_bin.astype(np.uint8))
 
-            plane.rotate_x(float(pitch_deg[frame_idx]), point=(0.0, 0.0, 0.0), inplace=True)
-            plane.rotate_y(float(roll_deg[frame_idx]), point=(0.0, 0.0, 0.0), inplace=True)
-            plane.rotate_z(float(yaw_deg[frame_idx]), point=(0.0, 0.0, 0.0), inplace=True)
-            plane.translate((float(pos_x[frame_idx]), float(pos_y[frame_idx]), float(pos_z[frame_idx])), inplace=True)
+    if not masks_2d:
+        raise ValueError("Nessun voxel foreground trovato nelle maschere per generare il volume 3D.")
 
-            plotter.add_mesh(plane, texture=tex, opacity=mesh_opacity, show_edges=False)
+    volume = np.stack(masks_2d, axis=0)  # (n_frames, h, w)
 
-    # 4. Salvataggio
-    plotter.set_background("white")
+    # Rimozione rumore 3D: mantiene le N componenti piu' grandi (non solo una),
+    # con eventuale soglia minima in voxel.
+    labels, n_labels = ndi.label(volume > 0)
+    if n_labels > 0:
+        counts = np.bincount(labels.ravel())
+        counts[0] = 0  # ignora sfondo
+        label_ids = np.arange(len(counts))
+        valid = label_ids[(label_ids != 0) & (counts >= min_component_voxels)]
+        if valid.size > 0:
+            valid_sorted = valid[np.argsort(counts[valid])[::-1]]
+            keep_labels = valid_sorted[:components_to_keep]
+            keep_mask = np.isin(labels, keep_labels)
+            volume = keep_mask.astype(np.uint8)
+    n_frames, h_px, w_px = volume.shape
+
+    # Stima spacing lungo avanzamento sonda da traiettoria odometrica
+    if len(sampled_indices) > 1:
+        dx = np.diff(pos_x[sampled_indices])
+        dy = np.diff(pos_y[sampled_indices])
+        dz = np.diff(pos_z[sampled_indices])
+        step_mm = float(np.median(np.sqrt(dx * dx + dy * dy + dz * dz)))
+        if not np.isfinite(step_mm) or step_mm <= 0:
+            step_mm = mm_per_pixel_z
+    else:
+        step_mm = mm_per_pixel_z
+
+    spacing = (step_mm, mm_per_pixel_z * frame_size_gain, mm_per_pixel_x * frame_size_gain)
+    grid = pv.ImageData(
+        dimensions=(w_px, h_px, n_frames),
+        spacing=(spacing[2], spacing[1], spacing[0]),
+        origin=(0.0, 0.0, 0.0),
+    )
+    grid.point_data["values"] = volume.transpose(2, 1, 0).flatten(order="F")
+
+    # VTK contour usa marching cubes per estrarre l'isovalue 0.5.
+    mesh = grid.contour(isosurfaces=[0.5], scalars="values")
+    if mesh.n_points == 0:
+        raise ValueError("Marching cubes non ha prodotto una superficie valida.")
+
     output_image.parent.mkdir(parents=True, exist_ok=True)
-    
+
+    # Se l'output richiesto è STL, esporta direttamente la mesh.
+    if output_image.suffix.lower() == ".stl":
+        mesh.save(str(output_image))
+        logging.info(f"Mesh 3D (marching cubes) salvata in STL: {output_image}")
+        return output_image
+
+    # Fallback: rendering immagine per output non STL (es. PNG).
+    plotter = pv.Plotter(title="Scansione Rene Segmentata", off_screen=off_screen)
+    plotter.add_axes()
+    plotter.add_mesh(mesh, color="#0066FF", opacity=mesh_opacity, smooth_shading=True, show_edges=False)
+    plotter.set_background("white")
     if off_screen:
-        plotter.screenshot(str(output_image))
-        logging.info(f"Render 3D salvato in background: {output_image}")
+        plotter.screenshot(str(output_image), transparent_background=True)
+        logging.info(f"Render 3D (marching cubes) salvato in background: {output_image}")
     else:
         logging.info("Apertura finestra 3D interattiva. Chiudere la finestra per continuare la pipeline.")
         plotter.show(screenshot=str(output_image))
-        logging.info(f"Render 3D salvato: {output_image}")
+        logging.info(f"Render 3D (marching cubes) salvato: {output_image}")
         
     return output_image

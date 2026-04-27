@@ -48,7 +48,7 @@ def run_pipeline(trial_name: str, skip_acquisition: bool):
     video_file = base_dir / "scansione_eco.avi"
     odom_csv = inter_dir / "odometria.csv"
     frames_dir = inter_dir / "segmented_frames"
-    render_img = out_dir / "render_finale_3d.png"
+    render_img = out_dir / "render_finale_3d.stl"
 
     logging.info(f"=== INIZIO PIPELINE PER: {trial_name} ===")
 
