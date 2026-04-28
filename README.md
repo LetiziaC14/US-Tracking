@@ -28,42 +28,76 @@ L'obiettivo è creare una corrispondenza temporale precisa e affidabile tra i du
   * Il Modulo Video è connesso all'ecografo tramite un cavo RCA singolo (video composito giallo) e al PC di elaborazione tramite porta USB.
 
 
-## ⚙️ Architettura Software (Pipeline Python)
-Il lato PC è gestito da una pipeline modulare scritta in Python, progettata per l'elaborazione dei dati grezzi, l'applicazione dell'Intelligenza Artificiale e la generazione dell'ambiente 3D finale. Il sistema è governato centralmente da un file `configs/config.yaml`.
+## ⚙️ Architettura Software (Pipeline Python) 
+La pipeline e` orchestrata da `pipeline.py` e usa i moduli in `src/`.
 
-La pipeline si divide in 4 moduli principali:
-1. **Acquisizione (`acquisition.py`):** Utilizza il multi-threading per ascoltare i pacchetti UDP dall'ESP32 e registrare i frame dalla scheda di acquisizione USB. L'avvio e l'arresto della registrazione sono comandati direttamente dall'hardware (pressione del tasto sull'ESP32).
-2. **Odometria (`odometry.py`):** Converte i dati grezzi dell'IMU (Pitch, Roll, Yaw) in una traiettoria spaziale 3D (X, Y, Z). Applica filtri per rimuovere il bias, compensare la deriva del giroscopio e calcolare il percorso basandosi sulla lunghezza dell'arco della curva inserita.
-3. **Segmentazione AI (`segmentation.py`):** Sfrutta un modello di Deep Learning allo stato dell'arte (**Segformer**) per l'inferenza semantica sulle immagini ecografiche. Include un'interfaccia interattiva per definire manualmente la Region of Interest (ROI) (crop) prima di avviare l'elaborazione, garantendo la massima precisione sui tessuti.
-4. **Rendering 3D (`visualization.py`):** Unisce la traiettoria spaziale (Odometria) con le maschere predittive dell'AI utilizzando `PyVista`. Mappa ogni frame bidimensionale segmentato lungo il percorso 3D calcolato, generando la ricostruzione volumetrica finale.
+### 1) Acquisizione (`src/acquisition.py`)
+- Due thread paralleli:
+- thread UDP: riceve pacchetti e marker da ESP32.
+- thread video: acquisisce frame da OpenCV e visualizza live.
+- La scrittura su file parte solo dopo `MARKER_START`.
+- Alla ricezione di `MARKER_STOP` entrambi i thread terminano.
+- Output:
+- `data/01_raw/<trial>/dati_sensore.csv`
+- `data/01_raw/<trial>/scansione_eco.avi`
+- `data/01_raw/<trial>/log_tempi_video.csv`
 
----
-## 💻 Esecuzione
-L'intera pipeline viene gestita da riga di comando. Prima di iniziare, assicurati di aver aperto il terminale e di esserti posizionato nella cartella principale del progetto (`US-Tracking/`).
+### 2) Odometria (`src/odometry.py`)
+- Converte i dati grezzi dell'IMU (Pitch, Roll, Yaw) in una traiettoria spaziale 3D (X, Y, Z). Applica filtri per rimuovere il bias, compensare la deriva del giroscopio e calcolare il percorso basandosi sulla lunghezza dell'arco della curva inserita `distanza_totale_mm`.
+- Output principale: `data/02_intermediate/<trial>/odometria.csv`.
 
+
+### 3) Segmentazione (`src/segmentation.py`)
+- Modello: `Segformer (mit_b0)` via `segmentation_models_pytorch`, 3 classi.
+- Inferenza frame-by-frame con resize a `image_size`.
+- ROI:
+- manuale (`cv2.selectROI`) oppure da `crop_roi` in config;
+- auto-crop stimato da profili di intensita` su frame campionati (se usato).
+- Post-processing:
+- recupero secondaria struttura con soglia probabilistica + morfologia + connected components;
+- merge opzionale foreground in due-classi (foreground/background).
+- Output attuale salvato: preview RGB `*_pred_mask_vis.png`.
+
+### 4) Ricostruzione 3D e STL (`src/visualization.py`)
+- Smoothing temporale/spaziale della traiettoria:
+- median+mean rolling + EMA per angoli e posizioni;
+- limitazione step angolare massimo;
+- Costruzione volume 3D da maschere binarie.
+- mantenimento delle `N` componenti piu` grandi (`components_to_keep`) con soglia voxel (`min_component_voxels`).
+- smoothing mesh (`laplacian` o `taubin`);
+
+
+## Esecuzione
 ```bash
-python pipeline.py --trial nome_della_prova
+python pipeline.py --trial scansione_rene_5
 ```
 
-## 📂 Struttura del Progetto
-Il repository è organizzato per mantenere una rigorosa separazione tra codice, configurazioni e dati clinici/sperimentali.
+Per rielaborare dati gia` acquisiti:
+```bash
+python pipeline.py --trial scansione_rene_5 --skip-acq
+```
 
+## Struttura Progetto
 ```text
-progetto_ecografo/
-├── arduino/                     # Firmware C++ per ESP32
-├── configs/
-│   └── config.yaml             
-├── data/                       
-│   ├── 01_raw/                  # Video .avi e CSV Sensori grezzi
-│   ├── 02_intermediate/         # odometria calcolata
-│   └── 03_outputs/              
-├── models/
-│   └── best_model.pth           # Pesi pre-addestrati 
-├── src/                         
-│   ├── __init__.py
-│   ├── acquisition.py           
-│   ├── odometry.py              
-│   ├── segmentation.py          
-│   └── visualization.py         
-├── pipeline.py                  
-└── requirements.txt             
+US-Tracking/
+|-- arduino/
+|-- configs/
+|   `-- config.yaml
+|-- data/
+|   |-- 01_raw/
+|   |-- 02_intermediate/
+|   `-- 03_outputs/
+|-- models/
+|-- src/
+|   |-- acquisition.py
+|   |-- odometry.py
+|   |-- segmentation.py
+|   `-- visualization.py
+|-- pipeline.py
+`-- requirements.txt
+```
+
+Installa:
+```bash
+pip install -r requirements.txt
+```
