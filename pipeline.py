@@ -2,6 +2,7 @@ import argparse
 import logging
 import sys
 import yaml
+import shutil
 from pathlib import Path
 
 # =====================================================================
@@ -29,6 +30,16 @@ def load_config(config_path: Path) -> dict:
     with open(config_path, "r") as file:
         return yaml.safe_load(file)
 
+def _clear_directory(directory: Path):
+    """Svuota una directory mantenendo la directory stessa."""
+    if not directory.exists():
+        return
+    for item in directory.iterdir():
+        if item.is_dir():
+            shutil.rmtree(item)
+        else:
+            item.unlink()
+
 def run_pipeline(trial_name: str, skip_acquisition: bool):
     # Caricamento della configurazione centralizzata
     config_path = ROOT_DIR / "configs" / "config.yaml"
@@ -42,6 +53,11 @@ def run_pipeline(trial_name: str, skip_acquisition: bool):
     base_dir.mkdir(parents=True, exist_ok=True)
     inter_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Per ogni esecuzione si rigenerano completamente intermedi e output del trial.
+    _clear_directory(inter_dir)
+    _clear_directory(out_dir)
+    logging.info(f"Cartelle pulite: {inter_dir} e {out_dir}")
     
     # Definizione standardizzata dei percorsi dei file
     imu_csv = base_dir / "dati_sensore.csv"

@@ -71,6 +71,137 @@ def _max_abs_delta(values: np.ndarray) -> float:
     if len(values) < 2: return 0.0
     return float(np.max(np.abs(np.diff(values))))
 
+def _align_mesh_longest_axis_to_x(mesh: pv.PolyData) -> pv.PolyData:
+    """
+    Ruota la mesh in modo che il suo asse principale (PCA) sia allineato all'asse X.
+    """
+    if mesh.n_points < 3:
+        return mesh
+
+    points = np.asarray(mesh.points, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 3:
+        return mesh
+
+    center = points.mean(axis=0)
+    centered = points - center
+    cov = centered.T @ centered / max(1, centered.shape[0] - 1)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    principal = eigvecs[:, int(np.argmax(eigvals))]
+
+    norm = np.linalg.norm(principal)
+    if not np.isfinite(norm) or norm < 1e-12:
+        return mesh
+    principal = principal / norm
+    target = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+
+    dot = float(np.clip(np.dot(principal, target), -1.0, 1.0))
+    if dot > 1.0 - 1e-8:
+        return mesh
+
+    if dot < -1.0 + 1e-8:
+        axis = np.cross(principal, np.array([0.0, 1.0, 0.0], dtype=np.float64))
+        if np.linalg.norm(axis) < 1e-8:
+            axis = np.cross(principal, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+        angle = np.pi
+    else:
+        axis = np.cross(principal, target)
+        angle = float(np.arccos(dot))
+
+    axis_norm = np.linalg.norm(axis)
+    if not np.isfinite(axis_norm) or axis_norm < 1e-12:
+        return mesh
+    axis = axis / axis_norm
+
+    # Formula di Rodrigues per matrice di rotazione 3x3.
+    kx, ky, kz = axis
+    K = np.array([[0.0, -kz, ky], [kz, 0.0, -kx], [-ky, kx, 0.0]], dtype=np.float64)
+    I = np.eye(3, dtype=np.float64)
+    R = I + np.sin(angle) * K + (1.0 - np.cos(angle)) * (K @ K)
+
+    rotated_points = centered @ R.T + center
+    mesh_out = mesh.copy(deep=True)
+    mesh_out.points = rotated_points.astype(np.float32)
+    return mesh_out
+
+def _pin_mesh_yz_min_to_zero(mesh: pv.PolyData) -> pv.PolyData:
+    """
+    Trasla la mesh in modo che ymin=0 e zmin=0, mantenendo invariata x.
+    """
+    if mesh.n_points < 1:
+        return mesh
+    points = np.asarray(mesh.points, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 3:
+        return mesh
+    y_min = float(np.min(points[:, 1]))
+    z_min = float(np.min(points[:, 2]))
+    out = mesh.copy(deep=True)
+    shifted = points.copy()
+    shifted[:, 1] -= y_min
+    shifted[:, 2] -= z_min
+    out.points = shifted.astype(np.float32)
+    return out
+
+def _pin_mesh_z_min_to_zero(mesh: pv.PolyData) -> pv.PolyData:
+    """Trasla la mesh lungo Z in modo che zmin=0, mantenendo invariati X e Y."""
+    if mesh.n_points < 1:
+        return mesh
+    points = np.asarray(mesh.points, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 3:
+        return mesh
+    z_min = float(np.min(points[:, 2]))
+    shifted = points.copy()
+    shifted[:, 2] -= z_min
+    out = mesh.copy(deep=True)
+    out.points = shifted.astype(np.float32)
+    return out
+
+def _rotate_mesh_x_deg(mesh: pv.PolyData, angle_deg: float) -> pv.PolyData:
+    """Ruota la mesh attorno all'asse X rispetto al suo centro geometrico."""
+    if mesh.n_points < 1:
+        return mesh
+    angle = float(angle_deg)
+    if not np.isfinite(angle) or abs(angle) < 1e-12:
+        return mesh
+    points = np.asarray(mesh.points, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 3:
+        return mesh
+    center = points.mean(axis=0)
+    centered = points - center
+    t = np.deg2rad(angle)
+    c = float(np.cos(t))
+    s = float(np.sin(t))
+    r = np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+    rotated = centered @ r.T + center
+    out = mesh.copy(deep=True)
+    out.points = rotated.astype(np.float32)
+    return out
+
+def _pin_start_extremity_y_to_zero(mesh: pv.PolyData, x_slice_ratio: float = 0.02) -> pv.PolyData:
+    """
+    Trasla la mesh lungo Y in modo che l'estremita' iniziale (lato x minimo) abbia y=0.
+    L'estremita' viene stimata con i punti nel primo tratto lungo X.
+    """
+    if mesh.n_points < 1:
+        return mesh
+    points = np.asarray(mesh.points, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 3:
+        return mesh
+    x = points[:, 0]
+    x_min = float(np.min(x))
+    x_max = float(np.max(x))
+    dx = x_max - x_min
+    ratio = min(max(float(x_slice_ratio), 1e-4), 0.25)
+    x_thr = x_min + dx * ratio
+    mask = x <= x_thr
+    if not np.any(mask):
+        mask = x == x_min
+    y_ref = float(np.median(points[mask, 1]))
+    shifted = points.copy()
+    shifted[:, 1] -= y_ref
+    out = mesh.copy(deep=True)
+    out.points = shifted.astype(np.float32)
+    return out
+
 def _pick_angle_columns(df: pd.DataFrame):
     pitch_col = "Pitch_corr_deg" if "Pitch_corr_deg" in df.columns else "Pitch_deg"
     roll_col = "Roll_corr_deg" if "Roll_corr_deg" in df.columns else "Roll_deg"
@@ -118,6 +249,43 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
     off_screen = cfg.get("off_screen_rendering", True) # Default True per pipeline
     components_to_keep = max(1, int(cfg.get("components_to_keep", 2)))
     min_component_voxels = max(0, int(cfg.get("min_component_voxels", 0)))
+    stl_smoothing_enabled = bool(cfg.get("stl_smoothing_enabled", True))
+    stl_smoothing_iterations = max(1, int(cfg.get("stl_smoothing_iterations", 30)))
+    stl_smoothing_relaxation = float(cfg.get("stl_smoothing_relaxation_factor", 0.01))
+    stl_smoothing_relaxation = min(max(stl_smoothing_relaxation, 1e-4), 0.5)
+    stl_smoothing_boundary = bool(cfg.get("stl_smoothing_boundary_smoothing", True))
+    stl_smoothing_feature = bool(cfg.get("stl_smoothing_feature_smoothing", False))
+    stl_smoothing_edge_angle = float(cfg.get("stl_smoothing_edge_angle", 15.0))
+    stl_smoothing_feature_angle = float(cfg.get("stl_smoothing_feature_angle", 45.0))
+    stl_smoothing_method = str(cfg.get("stl_smoothing_method", "laplacian")).strip().lower()
+    if stl_smoothing_method not in {"laplacian", "taubin"}:
+        logging.warning(f"Metodo smoothing STL non valido '{stl_smoothing_method}', uso 'laplacian'.")
+        stl_smoothing_method = "laplacian"
+    stl_smoothing_taubin_pass_band = float(cfg.get("stl_smoothing_taubin_pass_band", 0.10))
+    stl_smoothing_taubin_pass_band = min(max(stl_smoothing_taubin_pass_band, 1e-4), 2.0)
+    stl_align_longest_axis_to_x = bool(cfg.get("stl_align_longest_axis_to_x", True))
+    stl_rotate_x_deg = float(cfg.get("stl_rotate_x_deg", 0.0))
+    stl_pin_start_extremity_y_to_zero = bool(cfg.get("stl_pin_start_extremity_y_to_zero", True))
+    stl_extremity_slice_ratio = float(cfg.get("stl_extremity_slice_ratio", 0.02))
+    stl_pin_z_min_to_zero = bool(cfg.get("stl_pin_z_min_to_zero", True))
+    stl_pin_yz_min_to_zero = bool(cfg.get("stl_pin_yz_min_to_zero", True))
+    volume_smoothing_enabled = bool(cfg.get("volume_smoothing_enabled", False))
+    volume_smoothing_sigma_frames = max(0.0, float(cfg.get("volume_smoothing_sigma_frames", 1.0)))
+    volume_smoothing_sigma_y = max(0.0, float(cfg.get("volume_smoothing_sigma_y", 0.8)))
+    volume_smoothing_sigma_x = max(0.0, float(cfg.get("volume_smoothing_sigma_x", 0.8)))
+    surface_field = str(cfg.get("surface_field", "binary")).strip().lower()
+    if surface_field not in {"binary", "sdf"}:
+        logging.warning(f"Surface field non valido '{surface_field}', uso 'binary'.")
+        surface_field = "binary"
+    sdf_smoothing_sigma_frames = max(0.0, float(cfg.get("sdf_smoothing_sigma_frames", 1.4)))
+    sdf_smoothing_sigma_y = max(0.0, float(cfg.get("sdf_smoothing_sigma_y", 1.0)))
+    sdf_smoothing_sigma_x = max(0.0, float(cfg.get("sdf_smoothing_sigma_x", 1.0)))
+    contour_method = str(cfg.get("contour_method", "flying_edges")).strip().lower()
+    if contour_method not in {"contour", "marching_cubes", "flying_edges"}:
+        logging.warning(f"Metodo contour non valido '{contour_method}', uso 'flying_edges'.")
+        contour_method = "flying_edges"
+    iso_value = float(cfg.get("iso_value", 0.5))
+    iso_value = min(max(iso_value, 0.05), 0.95)
 
     # 1. Caricamento CSV
     df = pd.read_csv(aligned_csv)
@@ -159,17 +327,31 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
         if frame is None:
             continue
 
-        # Maschere "vis": foreground = tutto cio' che NON e' sfondo grigio (classe 2).
-        # Questo include sia struttura blu (classe 0) sia rossa (classe 1).
-        # Maschere "raw": foreground su classi 0/1/2; in quel caso consideriamo classe != 2.
+        # Gestione robusta:
+        # - maschere raw multi-classe (0/1/2): foreground = classe != 2
+        # - maschere raw binarie (0/1): foreground = classe 0 (blu), classe 1 = "resto"
+        # - maschere vis RGB con grigio: foreground = pixel != grigio
+        # - maschere vis RGB binarie blu/rosso: foreground = pixel blu
         if frame.ndim == 2:
-            mask_bin = frame != 2
+            unique_vals = np.unique(frame)
+            if np.all(np.isin(unique_vals, [0, 1])):
+                fg_class = int(cfg.get("binary_foreground_class", 0))
+                mask_bin = frame == fg_class
+            else:
+                bg_class = int(cfg.get("background_class_value", 2))
+                mask_bin = frame != bg_class
         else:
             if frame.shape[2] == 4:
                 frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGRA2RGB)
             else:
                 frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            mask_bin = np.any(frame_rgb != np.array([160, 160, 160], dtype=np.uint8), axis=2)
+            bg_rgb = np.array(cfg.get("background_rgb", [160, 160, 160]), dtype=np.uint8)
+            bg_present = np.any(np.all(frame_rgb == bg_rgb, axis=2))
+            if bg_present:
+                mask_bin = np.any(frame_rgb != bg_rgb, axis=2)
+            else:
+                fg_rgb = np.array(cfg.get("binary_foreground_rgb", [0, 0, 255]), dtype=np.uint8)
+                mask_bin = np.all(frame_rgb == fg_rgb, axis=2)
 
         if np.any(mask_bin):
             sampled_indices.append(frame_idx)
@@ -193,7 +375,45 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
             keep_labels = valid_sorted[:components_to_keep]
             keep_mask = np.isin(labels, keep_labels)
             volume = keep_mask.astype(np.uint8)
-    n_frames, h_px, w_px = volume.shape
+    if surface_field == "sdf":
+        fg = volume > 0
+        dist_out = ndi.distance_transform_edt(~fg)
+        dist_in = ndi.distance_transform_edt(fg)
+        # Signed distance: negativo dentro la struttura, positivo fuori.
+        volume_scalar = (dist_out - dist_in).astype(np.float32)
+        if sdf_smoothing_sigma_frames > 0 or sdf_smoothing_sigma_y > 0 or sdf_smoothing_sigma_x > 0:
+            volume_scalar = ndi.gaussian_filter(
+                volume_scalar,
+                sigma=(sdf_smoothing_sigma_frames, sdf_smoothing_sigma_y, sdf_smoothing_sigma_x),
+                mode="nearest",
+            )
+        if iso_value > 0:
+            logging.info("iso_value ignorato con surface_field='sdf' (isovalue fisso a 0.0).")
+        iso_surface_value = 0.0
+        logging.info(
+            "Campo SDF per contour attivo: "
+            f"sigma_frames={sdf_smoothing_sigma_frames:.2f}, "
+            f"sigma_y={sdf_smoothing_sigma_y:.2f}, "
+            f"sigma_x={sdf_smoothing_sigma_x:.2f}."
+        )
+    else:
+        volume_scalar = volume.astype(np.float32)
+        if volume_smoothing_enabled and (volume_smoothing_sigma_frames > 0 or volume_smoothing_sigma_y > 0 or volume_smoothing_sigma_x > 0):
+            volume_scalar = ndi.gaussian_filter(
+                volume_scalar,
+                sigma=(volume_smoothing_sigma_frames, volume_smoothing_sigma_y, volume_smoothing_sigma_x),
+                mode="nearest",
+            )
+            volume_scalar = np.clip(volume_scalar, 0.0, 1.0)
+            logging.info(
+                "Smoothing volume 3D applicato: "
+                f"sigma_frames={volume_smoothing_sigma_frames:.2f}, "
+                f"sigma_y={volume_smoothing_sigma_y:.2f}, "
+                f"sigma_x={volume_smoothing_sigma_x:.2f}."
+            )
+        iso_surface_value = iso_value
+
+    n_frames, h_px, w_px = volume_scalar.shape
 
     # Stima spacing lungo avanzamento sonda da traiettoria odometrica
     if len(sampled_indices) > 1:
@@ -212,10 +432,10 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
         spacing=(spacing[2], spacing[1], spacing[0]),
         origin=(0.0, 0.0, 0.0),
     )
-    grid.point_data["values"] = volume.transpose(2, 1, 0).flatten(order="F")
+    grid.point_data["values"] = volume_scalar.transpose(2, 1, 0).flatten(order="F")
 
     # VTK contour usa marching cubes per estrarre l'isovalue 0.5.
-    mesh = grid.contour(isosurfaces=[0.5], scalars="values")
+    mesh = grid.contour(isosurfaces=[iso_surface_value], scalars="values", method=contour_method)
     if mesh.n_points == 0:
         raise ValueError("Marching cubes non ha prodotto una superficie valida.")
 
@@ -223,8 +443,86 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
 
     # Se l'output richiesto è STL, esporta direttamente la mesh.
     if output_image.suffix.lower() == ".stl":
-        mesh.save(str(output_image))
-        logging.info(f"Mesh 3D (marching cubes) salvata in STL: {output_image}")
+        mesh_to_save = mesh
+        if stl_align_longest_axis_to_x:
+            mesh_to_save = _align_mesh_longest_axis_to_x(mesh_to_save)
+            bounds = mesh_to_save.bounds
+            dx = float(bounds[1] - bounds[0])
+            dy = float(bounds[3] - bounds[2])
+            dz = float(bounds[5] - bounds[4])
+            logging.info(
+                "Orientamento STL: asse principale allineato a X "
+                f"(extents mm approx: X={dx:.2f}, Y={dy:.2f}, Z={dz:.2f})."
+            )
+        if stl_smoothing_enabled:
+            pre_smooth_mesh = mesh_to_save
+            try:
+                if stl_smoothing_method == "taubin":
+                    mesh_to_save = mesh_to_save.smooth_taubin(
+                        n_iter=stl_smoothing_iterations,
+                        pass_band=stl_smoothing_taubin_pass_band,
+                        edge_angle=stl_smoothing_edge_angle,
+                        feature_angle=stl_smoothing_feature_angle,
+                        boundary_smoothing=stl_smoothing_boundary,
+                        feature_smoothing=stl_smoothing_feature,
+                    )
+                    logging.info(
+                        "Smoothing STL Taubin applicato: "
+                        f"n_iter={stl_smoothing_iterations}, "
+                        f"pass_band={stl_smoothing_taubin_pass_band:.4f}, "
+                        f"boundary={stl_smoothing_boundary}, "
+                        f"feature={stl_smoothing_feature}."
+                    )
+                else:
+                    mesh_to_save = mesh_to_save.smooth(
+                        n_iter=stl_smoothing_iterations,
+                        relaxation_factor=stl_smoothing_relaxation,
+                        edge_angle=stl_smoothing_edge_angle,
+                        feature_angle=stl_smoothing_feature_angle,
+                        boundary_smoothing=stl_smoothing_boundary,
+                        feature_smoothing=stl_smoothing_feature,
+                    )
+                    logging.info(
+                        "Smoothing STL Laplacian applicato: "
+                        f"n_iter={stl_smoothing_iterations}, "
+                        f"relax={stl_smoothing_relaxation:.4f}, "
+                        f"boundary={stl_smoothing_boundary}, "
+                        f"feature={stl_smoothing_feature}."
+                    )
+            except Exception as exc:
+                logging.warning(f"Smoothing STL fallito, salvo mesh originale: {exc}")
+                mesh_to_save = pre_smooth_mesh
+
+        if abs(stl_rotate_x_deg) > 1e-12:
+            mesh_to_save = _rotate_mesh_x_deg(mesh_to_save, stl_rotate_x_deg)
+            logging.info(f"Rotazione STL applicata attorno a X: {stl_rotate_x_deg:.2f} deg.")
+
+        if stl_pin_start_extremity_y_to_zero:
+            mesh_to_save = _pin_start_extremity_y_to_zero(mesh_to_save, x_slice_ratio=stl_extremity_slice_ratio)
+            b = mesh_to_save.bounds
+            logging.info(
+                "Posizionamento STL applicato: estremita' iniziale a y=0 "
+                f"(xmin={b[0]:.2f}, xmax={b[1]:.2f})."
+            )
+
+        if stl_pin_z_min_to_zero:
+            mesh_to_save = _pin_mesh_z_min_to_zero(mesh_to_save)
+            b = mesh_to_save.bounds
+            logging.info(
+                "Posizionamento STL applicato: zmin=0 "
+                f"(zmax={b[5]:.2f})."
+            )
+
+        if stl_pin_yz_min_to_zero:
+            mesh_to_save = _pin_mesh_yz_min_to_zero(mesh_to_save)
+            b = mesh_to_save.bounds
+            logging.info(
+                "Posizionamento STL applicato: ymin=0, zmin=0 "
+                f"(xmin={b[0]:.2f}, xmax={b[1]:.2f})."
+            )
+
+        mesh_to_save.save(str(output_image))
+        logging.info(f"Mesh 3D salvata in STL: {output_image}")
         return output_image
 
     # Fallback: rendering immagine per output non STL (es. PNG).

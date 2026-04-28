@@ -239,6 +239,28 @@ def _recover_secondary_structure(pred_mask: np.ndarray, probs: np.ndarray, cfg: 
     refined[rescued_mask.astype(bool)] = np.uint8(vessel_class_idx)
     return refined
 
+def _merge_foreground_keep_background(pred_mask: np.ndarray, cfg: dict) -> np.ndarray:
+    """
+    Unisce le classi di foreground in un'unica classe e mantiene il background invariato.
+    Default: foreground -> 0 (blu), background -> 2.
+    """
+    if pred_mask.ndim != 2:
+        return pred_mask
+
+    merge_enabled = cfg.get("merge_to_two_classes", True)
+    if not merge_enabled:
+        return pred_mask
+
+    foreground_class_idx = int(cfg.get("merge_foreground_class_index", cfg.get("merge_blue_class_index", 0)))
+    background_class_idx = int(cfg.get("merge_background_class_index", 2))
+
+    if foreground_class_idx == background_class_idx:
+        return pred_mask
+
+    merged = np.full_like(pred_mask, np.uint8(foreground_class_idx), dtype=np.uint8)
+    merged[pred_mask == background_class_idx] = np.uint8(background_class_idx)
+    return merged
+
 # --- FUNZIONE PRINCIPALE DELLA PIPELINE ---
 def run_inference(video_file: Path, weights_path: str, output_dir: Path, config: dict) -> Path:
     logging.info(f"Avvio segmentazione AI dal video: {video_file.name}")
@@ -332,13 +354,15 @@ def run_inference(video_file: Path, weights_path: str, output_dir: Path, config:
             probs_np = probs.squeeze(0).cpu().numpy().astype(np.float32)
             pred_mask = np.argmax(probs_np, axis=0).astype(np.uint8)
             pred_mask = _recover_secondary_structure(pred_mask, probs_np, cfg)
-            
-            # Salva la maschera "raw" a classi (0/1/2), usata dalla pipeline 3D.
-            mask_filename = f"frame_{frame_idx:04d}_pred_mask.png"
-            Image.fromarray(pred_mask).save(output_dir / mask_filename)
+            pred_mask = _merge_foreground_keep_background(pred_mask, cfg)
+             
+            # Salva la maschera con foreground unificato e background invariato.
+            # Default: foreground=0 (blue), background=2 (grey).
+            #mask_filename = f"frame_{frame_idx:04d}_pred_mask.png"
+            #Image.fromarray(pred_mask).save(output_dir / mask_filename)
 
             # Salva anche una preview colorata per ispezione visiva rapida.
-            # Mappatura coerente con il notebook: 0=blue, 1=red, 2=grey.
+            # Mappatura: 0=blue, 1=red, 2=grey.
             color_map = np.array(
                 [
                     [0, 0, 255],      # class 0

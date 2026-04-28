@@ -35,9 +35,12 @@ segmentation:
   weights_path: "models/segmentation_weights.pth"
   image_size: 512                   # La risoluzione (512x512) usata nel tuo USDataset
   device: "cpu"
+  merge_to_two_classes: true        # Unisce le classi di foreground e lascia invariata la classe background
+  merge_foreground_class_index: 0   # Classe usata per il foreground unificato (blue)
+  merge_background_class_index: 2   # Classe background mantenuta invariata (grey)
   manual_crop: true 
   crop_roi: null
-  auto_crop: true
+  auto_crop: null
   auto_crop_sample_frames: 24
   auto_crop_intensity_ratio: 0.25
   auto_crop_min_threshold: 5.0
@@ -62,7 +65,7 @@ visualization:
   window_pos: 21
   ema_alpha_angle: 0.35
   ema_alpha_pos: 0.45
-  step_frame: 2
+  step_frame: 1
   max_angle_step_deg: 4.0
   trim_edges: 8
   
@@ -78,6 +81,33 @@ visualization:
   frame_size_gain: 1.0
   mesh_opacity: 1.0
   frame_glob: "*_pred_mask_vis.png"
+  binary_foreground_class: 0        # Se maschera raw binaria: foreground = classe 0 (blue)
+  binary_foreground_rgb: [0, 0, 255]# Se maschera vis binaria: foreground = blu
+  stl_smoothing_enabled: true
+  stl_align_longest_axis_to_x: true
+  stl_rotate_x_deg: -90.0
+  stl_pin_start_extremity_y_to_zero: true
+  stl_extremity_slice_ratio: 0.02
+  stl_pin_z_min_to_zero: true
+  stl_pin_yz_min_to_zero: false
+  stl_smoothing_method: taubin
+  stl_smoothing_iterations: 700
+  stl_smoothing_relaxation_factor: 0.03
+  stl_smoothing_taubin_pass_band: 0.015
+  stl_smoothing_boundary_smoothing: true
+  stl_smoothing_feature_smoothing: true
+  stl_smoothing_edge_angle: 120.0
+  stl_smoothing_feature_angle: 120.0
+  volume_smoothing_enabled: true
+  volume_smoothing_sigma_frames: 1.6
+  volume_smoothing_sigma_y: 0.9
+  volume_smoothing_sigma_x: 0.9
+  surface_field: sdf
+  sdf_smoothing_sigma_frames: 3.2
+  sdf_smoothing_sigma_y: 1.9
+  sdf_smoothing_sigma_x: 1.9
+  contour_method: flying_edges
+  iso_value: 0.40
   components_to_keep: 2
   min_component_voxels: 0
   
