@@ -63,7 +63,7 @@ def run_pipeline(trial_name: str, skip_acquisition: bool):
     imu_csv = base_dir / "dati_sensore.csv"
     video_file = base_dir / "scansione_eco.avi"
     odom_csv = inter_dir / "odometria.csv"
-    frames_dir = inter_dir / "segmented_frames"
+    frames_dir = inter_dir / "cvc"
     render_img = out_dir / "render_finale_3d.stl"
 
     logging.info(f"=== INIZIO PIPELINE PER: {trial_name} ===")
@@ -93,9 +93,9 @@ def run_pipeline(trial_name: str, skip_acquisition: bool):
         # FASE 3: AI Segmentazione (Video -> Maschere PNG)
         logging.info("Estrazione e segmentazione frame AI in corso...")
         segmentation.run_inference(
-            video_file=video_file, 
-            weights_path=ROOT_DIR / config["segmentation"]["weights_path"], 
-            output_dir=frames_dir, 
+            video_file=video_file,
+            weights_path=ROOT_DIR / config["segmentation"]["weights_path"],
+            output_dir=frames_dir,
             config=config
         )
 

@@ -33,29 +33,24 @@ odometry:
 segmentation:
   # Inserisci qui il path corretto per la tua macchina
   weights_path: "models/segmentation_weights.pth"
+  input_frames_dir: null            # Se null usa automaticamente data/01_raw/<trial>/frames_<video_stem>
   image_size: 512                   # La risoluzione (512x512) usata nel tuo USDataset
   device: "cpu"
-  merge_to_two_classes: true        # Unisce le classi di foreground e lascia invariata la classe background
-  merge_foreground_class_index: 0   # Classe usata per il foreground unificato (blue)
-  merge_background_class_index: 2   # Classe background mantenuta invariata (grey)
-  manual_crop: true 
+  save_mode: "binary"               # "binary" (mask 0/255) o "color" (blu/rosso/grigio)
+  target_class: 2                   # Classe da mantenere in save_mode="binary"
+  save_class_map: true              # Salva anche *_pred_class.png
+  use_threshold: false              # Se true, usa threshold su grayscale invece del modello
+  threshold_value: 140
+  threshold_blur_ksize: 5
+  save_preview_mask: false          # Se true, salva anche *_pred_mask_vis.png
+  manual_crop: true
   crop_roi: null
-  auto_crop: null
+  auto_crop: false
   auto_crop_sample_frames: 24
   auto_crop_intensity_ratio: 0.25
   auto_crop_min_threshold: 5.0
   auto_crop_margin_px: 8
   auto_crop_min_size_ratio: 0.25
-  recover_secondary_structure: true
-  recover_target_components: 2
-  recover_class_index: 0
-  recover_prob_threshold: 0.10
-  recover_min_area_px: 120
-  recover_max_area_px: 30000
-  recover_max_aspect_ratio: 4.2
-  recover_border_margin_px: 1
-  recover_open_kernel: 3
-  recover_close_kernel: 5
 
 # 5. Visualizzazione e Rendering 3D
 # ------------------------------------------
@@ -80,7 +75,8 @@ visualization:
   mm_per_pixel_z: 0.10
   frame_size_gain: 1.0
   mesh_opacity: 1.0
-  frame_glob: "*_pred_mask_vis.png"
+  frame_glob: "*_pred_mask.png"
+  background_class_value: 255       # Maschera binaria: foreground nero (0), background bianco (255)
   binary_foreground_class: 0        # Se maschera raw binaria: foreground = classe 0 (blue)
   binary_foreground_rgb: [0, 0, 255]# Se maschera vis binaria: foreground = blu
   stl_smoothing_enabled: true
@@ -102,6 +98,11 @@ visualization:
   volume_smoothing_sigma_frames: 1.6
   volume_smoothing_sigma_y: 0.9
   volume_smoothing_sigma_x: 0.9
+  odometry_warp_enabled: true
+  odometry_warp_voxel_size_mm: 0.25
+  odometry_warp_max_grid_dim: 384
+  odometry_warp_close_iterations: 1
+  odometry_spacing_max_ratio: 2.5
   surface_field: sdf
   sdf_smoothing_sigma_frames: 3.2
   sdf_smoothing_sigma_y: 1.9

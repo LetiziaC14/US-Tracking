@@ -1,34 +1,37 @@
+import logging
 import os
 import tempfile
 import zipfile
-import logging
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
-import torch
 import segmentation_models_pytorch as smp
+import torch
 from PIL import Image
 from torchvision import transforms
 
-# --- FUNZIONI DI UTILITA' PER CARICAMENTO PESI ---
+
 def _repack_checkpoint_with_prefix(src_path: str) -> str:
     fd, fixed_path = tempfile.mkstemp(suffix=".pth")
     os.close(fd)
     root = "checkpoint"
-    with zipfile.ZipFile(src_path, "r") as zin, zipfile.ZipFile(fixed_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+    with zipfile.ZipFile(src_path, "r") as zin, zipfile.ZipFile(
+        fixed_path, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
         for info in zin.infolist():
             data = zin.read(info.filename)
             out_name = f"{root}/{info.filename}"
             zout.writestr(out_name, data)
     return fixed_path
 
+
 def _load_checkpoint_robust(model_path: str, map_location: torch.device):
     try:
         return torch.load(model_path, map_location=map_location)
-    except RuntimeError as e:
-        if "file in archive is not in a subdirectory" not in str(e):
+    except RuntimeError as exc:
+        if "file in archive is not in a subdirectory" not in str(exc):
             raise
         logging.warning("Checkpoint zip non standard rilevato. Riparazione in corso...")
         fixed_path = _repack_checkpoint_with_prefix(model_path)
@@ -37,6 +40,65 @@ def _load_checkpoint_robust(model_path: str, map_location: torch.device):
         finally:
             if os.path.exists(fixed_path):
                 os.remove(fixed_path)
+
+
+def _build_transform(img_size: int):
+    return transforms.Compose(
+        [
+            transforms.Resize((img_size, img_size)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
+        ]
+    )
+
+
+def _load_model(model_path: Path, device: torch.device):
+    if not model_path.exists():
+        raise FileNotFoundError(f"Model file not found: {model_path}")
+
+    model = smp.Segformer(
+        encoder_name="mit_b0",
+        encoder_weights=None,
+        in_channels=3,
+        classes=3,
+    )
+
+    state = _load_checkpoint_robust(str(model_path), map_location=device)
+    if isinstance(state, dict) and "state_dict" in state:
+        state = state["state_dict"]
+    if isinstance(state, dict) and any(k.startswith("module.") for k in state.keys()):
+        state = {k.replace("module.", "", 1): v for k, v in state.items()}
+
+    model.load_state_dict(state)
+    model = model.to(device)
+    model.eval()
+    return model
+
+
+def _predict_mask(model, x: torch.Tensor, device: torch.device) -> np.ndarray:
+    with torch.no_grad():
+        logits = model(x.to(device))
+        probs = torch.softmax(logits, dim=1)
+        pred = torch.argmax(probs, dim=1)
+    return pred.squeeze(0).cpu().numpy().astype(np.uint8)
+
+
+def _threshold_kidney_mask_pil(img: Image.Image, blur_ksize: int = 5, thresh: int = 180) -> np.ndarray:
+    gray = np.array(img.convert("L"), dtype=np.uint8)
+    if blur_ksize and blur_ksize > 1:
+        if blur_ksize % 2 == 0:
+            blur_ksize += 1
+        gray = cv2.GaussianBlur(gray, (blur_ksize, blur_ksize), 0)
+    _, mask = cv2.threshold(gray, int(thresh), 255, cv2.THRESH_BINARY)
+    return mask.astype(np.uint8)
+
+
+def _list_images(input_dir: Path):
+    images = sorted([p for p in input_dir.glob("*.png") if not p.name.endswith("_mask.png")])
+    if not images:
+        raise FileNotFoundError(f"No PNG images found in {input_dir}")
+    return images
+
 
 def _clip_crop_roi(crop_roi: Sequence[int], frame_shape: Tuple[int, int]) -> Optional[list]:
     if not crop_roi or len(crop_roi) != 4:
@@ -57,330 +119,137 @@ def _clip_crop_roi(crop_roi: Sequence[int], frame_shape: Tuple[int, int]) -> Opt
         return None
     return [y1, y2, x1, x2]
 
-def _estimate_auto_crop_roi(cap: cv2.VideoCapture, total_frames: int, cfg: dict) -> Optional[list]:
-    if total_frames <= 0:
-        return None
 
-    sample_frames = max(1, int(cfg.get("auto_crop_sample_frames", 24)))
-    intensity_ratio = float(cfg.get("auto_crop_intensity_ratio", 0.25))
-    min_threshold = float(cfg.get("auto_crop_min_threshold", 5.0))
-    margin_px = max(0, int(cfg.get("auto_crop_margin_px", 8)))
-    min_size_ratio = float(cfg.get("auto_crop_min_size_ratio", 0.25))
-    min_size_ratio = min(max(min_size_ratio, 0.05), 1.0)
-
-    frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    if frame_h <= 0 or frame_w <= 0:
-        return None
-
-    step = max(total_frames // sample_frames, 1)
-    frame_indices = list(range(0, total_frames, step))[:sample_frames]
-    rois = []
-
-    for idx in frame_indices:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-        ret, frame = cap.read()
-        if not ret or frame is None:
-            continue
-
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        col_means = gray.mean(axis=0)
-        row_means = gray.mean(axis=1)
-
-        col_thr = max(min_threshold, float(col_means.max()) * intensity_ratio)
-        row_thr = max(min_threshold, float(row_means.max()) * intensity_ratio)
-
-        active_cols = np.where(col_means >= col_thr)[0]
-        active_rows = np.where(row_means >= row_thr)[0]
-
-        if active_cols.size == 0 or active_rows.size == 0:
-            continue
-
-        y1 = int(active_rows[0])
-        y2 = int(active_rows[-1]) + 1
-        x1 = int(active_cols[0])
-        x2 = int(active_cols[-1]) + 1
-        rois.append((y1, y2, x1, x2))
-
-    if not rois:
-        return None
-
-    roi_arr = np.array(rois, dtype=np.float32)
-    y1, y2, x1, x2 = np.round(np.median(roi_arr, axis=0)).astype(int)
-
-    y1 = max(0, y1 - margin_px)
-    y2 = min(frame_h, y2 + margin_px)
-    x1 = max(0, x1 - margin_px)
-    x2 = min(frame_w, x2 + margin_px)
-
-    min_h = max(1, int(round(frame_h * min_size_ratio)))
-    min_w = max(1, int(round(frame_w * min_size_ratio)))
-
-    if (y2 - y1) < min_h:
-        cy = (y1 + y2) // 2
-        y1 = max(0, cy - (min_h // 2))
-        y2 = min(frame_h, y1 + min_h)
-        y1 = max(0, y2 - min_h)
-
-    if (x2 - x1) < min_w:
-        cx = (x1 + x2) // 2
-        x1 = max(0, cx - (min_w // 2))
-        x2 = min(frame_w, x1 + min_w)
-        x1 = max(0, x2 - min_w)
-
-    return _clip_crop_roi([y1, y2, x1, x2], (frame_h, frame_w))
-
-def _count_large_components(binary_mask: np.ndarray, min_area_px: int) -> int:
-    if binary_mask is None or binary_mask.size == 0:
-        return 0
-    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(binary_mask.astype(np.uint8), connectivity=8)
-    count = 0
-    for comp_idx in range(1, num_labels):
-        area = int(stats[comp_idx, cv2.CC_STAT_AREA])
-        if area >= min_area_px:
-            count += 1
-    return count
-
-def _extract_top_components(
-    binary_mask: np.ndarray,
-    target_count: int,
-    min_area_px: int,
-    max_area_px: int,
-    max_aspect_ratio: float,
-    border_margin_px: int,
-) -> Tuple[np.ndarray, int]:
-    h, w = binary_mask.shape
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary_mask.astype(np.uint8), connectivity=8)
-
-    ranked_components = []
-    for comp_idx in range(1, num_labels):
-        x = int(stats[comp_idx, cv2.CC_STAT_LEFT])
-        y = int(stats[comp_idx, cv2.CC_STAT_TOP])
-        cw = int(stats[comp_idx, cv2.CC_STAT_WIDTH])
-        ch = int(stats[comp_idx, cv2.CC_STAT_HEIGHT])
-        area = int(stats[comp_idx, cv2.CC_STAT_AREA])
-
-        if area < min_area_px or area > max_area_px:
-            continue
-        if x <= border_margin_px or y <= border_margin_px:
-            continue
-        if (x + cw) >= (w - border_margin_px) or (y + ch) >= (h - border_margin_px):
-            continue
-
-        aspect = max(cw / max(ch, 1), ch / max(cw, 1))
-        if aspect > max_aspect_ratio:
-            continue
-
-        ranked_components.append((area, comp_idx))
-
-    ranked_components.sort(reverse=True)
-    kept = ranked_components[:target_count]
-
-    out_mask = np.zeros_like(binary_mask, dtype=np.uint8)
-    for _, comp_idx in kept:
-        out_mask[labels == comp_idx] = 1
-
-    return out_mask, len(ranked_components)
-
-def _recover_secondary_structure(pred_mask: np.ndarray, probs: np.ndarray, cfg: dict) -> np.ndarray:
-    if pred_mask.ndim != 2 or probs.ndim != 3:
-        return pred_mask
-
-    enable_recovery = cfg.get("recover_secondary_structure", True)
-    if not enable_recovery:
-        return pred_mask
-
-    target_components = max(1, int(cfg.get("recover_target_components", 2)))
-    min_area_px = max(1, int(cfg.get("recover_min_area_px", 120)))
-
-    existing_fg = ((pred_mask == 0) | (pred_mask == 1)).astype(np.uint8)
-    existing_count = _count_large_components(existing_fg, min_area_px)
-    if existing_count >= target_components:
-        return pred_mask
-
-    vessel_class_idx = int(cfg.get("recover_class_index", 0))
-    if vessel_class_idx < 0 or vessel_class_idx >= probs.shape[0]:
-        vessel_class_idx = 0
-
-    prob_threshold = float(cfg.get("recover_prob_threshold", 0.10))
-    prob_threshold = min(max(prob_threshold, 0.01), 0.99)
-
-    candidate = (probs[vessel_class_idx] >= prob_threshold).astype(np.uint8)
-
-    open_kernel = max(1, int(cfg.get("recover_open_kernel", 3)))
-    close_kernel = max(1, int(cfg.get("recover_close_kernel", 5)))
-    if open_kernel % 2 == 0:
-        open_kernel += 1
-    if close_kernel % 2 == 0:
-        close_kernel += 1
-
-    if open_kernel > 1:
-        candidate = cv2.morphologyEx(candidate, cv2.MORPH_OPEN, np.ones((open_kernel, open_kernel), np.uint8))
-    if close_kernel > 1:
-        candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, np.ones((close_kernel, close_kernel), np.uint8))
-
-    max_area_px = max(min_area_px, int(cfg.get("recover_max_area_px", int(pred_mask.size))))
-    max_aspect_ratio = max(1.0, float(cfg.get("recover_max_aspect_ratio", 4.2)))
-    border_margin_px = max(0, int(cfg.get("recover_border_margin_px", 1)))
-
-    rescued_mask, candidate_count = _extract_top_components(
-        binary_mask=candidate,
-        target_count=target_components,
-        min_area_px=min_area_px,
-        max_area_px=max_area_px,
-        max_aspect_ratio=max_aspect_ratio,
-        border_margin_px=border_margin_px,
-    )
-
-    if candidate_count <= existing_count:
-        return pred_mask
-
-    refined = pred_mask.copy()
-    refined[rescued_mask.astype(bool)] = np.uint8(vessel_class_idx)
-    return refined
-
-def _merge_foreground_keep_background(pred_mask: np.ndarray, cfg: dict) -> np.ndarray:
-    """
-    Unisce le classi di foreground in un'unica classe e mantiene il background invariato.
-    Default: foreground -> 0 (blu), background -> 2.
-    """
-    if pred_mask.ndim != 2:
-        return pred_mask
-
-    merge_enabled = cfg.get("merge_to_two_classes", True)
-    if not merge_enabled:
-        return pred_mask
-
-    foreground_class_idx = int(cfg.get("merge_foreground_class_index", cfg.get("merge_blue_class_index", 0)))
-    background_class_idx = int(cfg.get("merge_background_class_index", 2))
-
-    if foreground_class_idx == background_class_idx:
-        return pred_mask
-
-    merged = np.full_like(pred_mask, np.uint8(foreground_class_idx), dtype=np.uint8)
-    merged[pred_mask == background_class_idx] = np.uint8(background_class_idx)
-    return merged
-
-# --- FUNZIONE PRINCIPALE DELLA PIPELINE ---
-def run_inference(video_file: Path, weights_path: str, output_dir: Path, config: dict) -> Path:
-    logging.info(f"Avvio segmentazione AI dal video: {video_file.name}")
-    
-    cfg = config.get("segmentation", {})
-    device_str = cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu")
-    device = torch.device(device_str)
-    
-    # Lettura parametri dal config
-    manual_crop = cfg.get("manual_crop", False)
-    crop_roi = cfg.get("crop_roi", None)
-    auto_crop = cfg.get("auto_crop", True)
-    
-    # 1. Inizializzazione Modello
-    logging.info(f"Caricamento modello Segformer su dispositivo: {device}")
-    model = smp.Segformer(encoder_name="mit_b0", encoder_weights=None, in_channels=3, classes=3)
-    checkpoint = _load_checkpoint_robust(str(weights_path), map_location=device)
-    state_dict = checkpoint["state_dict"] if isinstance(checkpoint, dict) and "state_dict" in checkpoint else checkpoint
-    model.load_state_dict(state_dict)
-    model.to(device)
-    model.eval()
-
-    image_transform = transforms.Compose([
-        transforms.ToPILImage(),
-        transforms.Resize((cfg.get("image_size", 512), cfg.get("image_size", 512))),
-        transforms.ToTensor(),
-    ])
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    
+def _extract_video_frames(video_file: Path, out_dir: Path) -> int:
+    out_dir.mkdir(parents=True, exist_ok=True)
     cap = cv2.VideoCapture(str(video_file))
     if not cap.isOpened():
         raise ValueError(f"Impossibile aprire il video: {video_file}")
 
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-
-    if crop_roi is not None:
-        clipped = _clip_crop_roi(crop_roi, (frame_h, frame_w))
-        if clipped is None:
-            logging.warning("crop_roi da config non valida o fuori dai limiti. Ignoro il crop manuale da config.")
-            crop_roi = None
-        else:
-            crop_roi = clipped
-
-    # --- INTERFACCIA CROP MANUALE ---
-    if manual_crop and total_frames > 0:
-        ret, first_frame = cap.read()
-        if ret:
-            logging.info("Apertura finestra di Crop. Disegna il rettangolo e premi SPAZIO o INVIO.")
-            window_name = "Seleziona Area (Premi SPAZIO per confermare)"
-            
-            # Apre l'interfaccia interattiva
-            roi = cv2.selectROI(window_name, first_frame, showCrosshair=True, fromCenter=False)
-            cv2.destroyWindow(window_name)
-            
-            x, y, w, h = roi
-            if w > 0 and h > 0:
-                crop_roi = [y, y+h, x, x+w]
-                logging.info(f"Area di ritaglio confermata: {crop_roi}")
-            else:
-                logging.warning("Nessun rettangolo disegnato. Procedo con l'immagine intera.")
-            
-            # Riavvolge il video al primo frame per non perderlo durante l'inferenza
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-
-    # --- ELABORAZIONE VIDEO ---
-    logging.info(f"Inizio inferenza su {total_frames} frame...")
-    frame_idx = 0
-    saved_count = 0
-
-    with torch.no_grad():
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break 
-            
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            
-            # Applica il crop se definito
-            if crop_roi and len(crop_roi) == 4:
-                clipped_roi = _clip_crop_roi(crop_roi, frame_rgb.shape[:2])
-                if clipped_roi:
-                    y1, y2, x1, x2 = clipped_roi
-                    frame_rgb = frame_rgb[y1:y2, x1:x2]
-             
-            input_tensor = image_transform(frame_rgb).unsqueeze(0).to(device)
-            outputs = model(input_tensor)
-            probs = torch.softmax(outputs, dim=1)
-            probs_np = probs.squeeze(0).cpu().numpy().astype(np.float32)
-            pred_mask = np.argmax(probs_np, axis=0).astype(np.uint8)
-            pred_mask = _recover_secondary_structure(pred_mask, probs_np, cfg)
-            pred_mask = _merge_foreground_keep_background(pred_mask, cfg)
-             
-            # Salva la maschera con foreground unificato e background invariato.
-            # Default: foreground=0 (blue), background=2 (grey).
-            #mask_filename = f"frame_{frame_idx:04d}_pred_mask.png"
-            #Image.fromarray(pred_mask).save(output_dir / mask_filename)
-
-            # Salva anche una preview colorata per ispezione visiva rapida.
-            # Mappatura: 0=blue, 1=red, 2=grey.
-            color_map = np.array(
-                [
-                    [0, 0, 255],      # class 0
-                    [255, 0, 0],      # class 1
-                    [160, 160, 160],  # class 2
-                ],
-                dtype=np.uint8,
-            )
-            vis_mask = color_map[pred_mask]
-            vis_filename = f"frame_{frame_idx:04d}_pred_mask_vis.png"
-            Image.fromarray(vis_mask).save(output_dir / vis_filename)
-            
-            saved_count += 1
-            frame_idx += 1
-            
-            if frame_idx % 50 == 0:
-                logging.info(f"Elaborati {frame_idx}/{total_frames} frame...")
-
+    count = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        frame_path = out_dir / f"frame_{count:04d}.png"
+        cv2.imwrite(str(frame_path), frame)
+        count += 1
     cap.release()
-    logging.info(f"Segmentazione completata. Salvate {saved_count} maschere.")
+    return count
+
+
+def _resolve_input_frames_dir(video_file: Path, cfg: dict, output_dir: Path) -> Path:
+    configured_dir = cfg.get("input_frames_dir")
+    if configured_dir:
+        input_dir = Path(configured_dir)
+        if not input_dir.is_absolute():
+            input_dir = Path.cwd() / input_dir
+        return input_dir
+
+    default_dir = video_file.parent / f"frames_{video_file.stem}"
+    if default_dir.exists():
+        return default_dir
+
+    extracted_dir = output_dir.parent / f"{video_file.stem}_frames"
+    _extract_video_frames(video_file, extracted_dir)
+    return extracted_dir
+
+
+def run_inference(video_file: Path, weights_path: str, output_dir: Path, config: dict) -> Path:
+    logging.info(f"Avvio segmentazione AI (stile prediction.ipynb) dal video: {video_file.name}")
+
+    cfg = config.get("segmentation", {})
+    device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
+
+    img_size = int(cfg.get("image_size", 512))
+    save_mode = str(cfg.get("save_mode", "binary")).strip().lower()
+    target_class = int(cfg.get("target_class", 2))
+    save_class_map = bool(cfg.get("save_class_map", True))
+    use_threshold = bool(cfg.get("use_threshold", False))
+    threshold_value = int(cfg.get("threshold_value", 140))
+    threshold_blur_ksize = int(cfg.get("threshold_blur_ksize", 5))
+    manual_crop = bool(cfg.get("manual_crop", False))
+    crop_roi = cfg.get("crop_roi", None)
+
+    if save_mode not in {"binary", "color"}:
+        logging.warning(f"save_mode non valido '{save_mode}', uso 'binary'.")
+        save_mode = "binary"
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    input_dir = _resolve_input_frames_dir(video_file=video_file, cfg=cfg, output_dir=output_dir)
+    logging.info(f"Input frame directory: {input_dir}")
+    images = _list_images(input_dir)
+
+    # Crop manuale/da config applicato a tutti i frame input.
+    applied_roi = None
+    if crop_roi is not None:
+        first_shape = np.array(Image.open(images[0]).convert("RGB")).shape[:2]
+        applied_roi = _clip_crop_roi(crop_roi, first_shape)
+        if applied_roi is None:
+            logging.warning("crop_roi da config non valida. Ignoro il crop da config.")
+
+    if manual_crop:
+        first_rgb = np.array(Image.open(images[0]).convert("RGB"))
+        first_bgr = cv2.cvtColor(first_rgb, cv2.COLOR_RGB2BGR)
+        window_name = "Seleziona Area (Premi SPAZIO o INVIO per confermare)"
+        logging.info("Apertura finestra crop manuale...")
+        roi = cv2.selectROI(window_name, first_bgr, showCrosshair=True, fromCenter=False)
+        cv2.destroyWindow(window_name)
+        x, y, w, h = roi
+        if w > 0 and h > 0:
+            applied_roi = [int(y), int(y + h), int(x), int(x + w)]
+            logging.info(f"Crop manuale confermato: {applied_roi}")
+        else:
+            logging.warning("Nessun crop manuale selezionato. Procedo senza crop.")
+            applied_roi = applied_roi
+
+    transform = _build_transform(img_size)
+    model = None if use_threshold else _load_model(Path(weights_path), device)
+
+    color_map = np.array(
+        [
+            [0, 0, 255],      # class 0: blue
+            [255, 0, 0],      # class 1: red
+            [160, 160, 160],  # class 2: grey
+        ],
+        dtype=np.uint8,
+    )
+
+    for idx, img_path in enumerate(images):
+        img = Image.open(img_path).convert("RGB")
+        if applied_roi:
+            arr = np.array(img)
+            clipped_roi = _clip_crop_roi(applied_roi, arr.shape[:2])
+            if clipped_roi:
+                y1, y2, x1, x2 = clipped_roi
+                arr = arr[y1:y2, x1:x2]
+                img = Image.fromarray(arr).convert("RGB")
+        base = img_path.stem
+
+        if use_threshold:
+            pred_bin = _threshold_kidney_mask_pil(
+                img, blur_ksize=threshold_blur_ksize, thresh=threshold_value
+            )
+            mask_to_save = pred_bin
+            pred_class = None
+        else:
+            x = transform(img).unsqueeze(0)
+            pred_class = _predict_mask(model, x, device)
+            if save_mode == "color":
+                mask_to_save = color_map[pred_class]
+            else:
+                mask_to_save = ((pred_class == target_class).astype(np.uint8) * 255)
+
+        out_path = output_dir / f"{base}_pred_mask.png"
+        Image.fromarray(mask_to_save).save(out_path)
+
+        if save_class_map and (pred_class is not None):
+            class_path = output_dir / f"{base}_pred_class.png"
+            Image.fromarray(pred_class.astype(np.uint8)).save(class_path)
+
+        if (idx + 1) % 50 == 0:
+            logging.info(f"Elaborati {idx + 1}/{len(images)} frame...")
+
+    logging.info(f"Segmentazione completata. Salvate {len(images)} maschere in {output_dir}.")
     return output_dir

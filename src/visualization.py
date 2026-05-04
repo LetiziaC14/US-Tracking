@@ -71,6 +71,143 @@ def _max_abs_delta(values: np.ndarray) -> float:
     if len(values) < 2: return 0.0
     return float(np.max(np.abs(np.diff(values))))
 
+def _rodrigues_rotate(v: np.ndarray, axis: np.ndarray, angle_rad: float) -> np.ndarray:
+    """Ruota un vettore attorno a un asse unitario con formula di Rodrigues."""
+    c = float(np.cos(angle_rad))
+    s = float(np.sin(angle_rad))
+    return v * c + np.cross(axis, v) * s + axis * (np.dot(axis, v) * (1.0 - c))
+
+def _frame_basis_from_angles(pitch_deg: float, yaw_deg: float, roll_deg: float):
+    """
+    Costruisce una base ortonormale locale (u, v, f):
+    - f: asse di avanzamento sonda (coerente con odometry.py)
+    - u/v: assi del piano immagine ruotati col roll.
+    """
+    p = np.deg2rad(float(pitch_deg))
+    y = np.deg2rad(float(yaw_deg))
+    r = np.deg2rad(float(roll_deg))
+
+    f = np.array(
+        [
+            np.sin(p),
+            np.cos(p) * np.sin(y),
+            np.cos(p) * np.cos(y),
+        ],
+        dtype=np.float64,
+    )
+    n = np.linalg.norm(f)
+    if not np.isfinite(n) or n < 1e-12:
+        f = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    else:
+        f = f / n
+
+    ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    if abs(float(np.dot(f, ref))) > 0.9:
+        ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+
+    u = np.cross(ref, f)
+    un = np.linalg.norm(u)
+    if not np.isfinite(un) or un < 1e-12:
+        u = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    else:
+        u = u / un
+    v = np.cross(f, u)
+    vn = np.linalg.norm(v)
+    if not np.isfinite(vn) or vn < 1e-12:
+        v = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    else:
+        v = v / vn
+
+    if abs(r) > 1e-12:
+        u = _rodrigues_rotate(u, f, r)
+        v = _rodrigues_rotate(v, f, r)
+
+    return u, v, f
+
+def _build_warped_volume_from_odometry(
+    masks_2d: list[np.ndarray],
+    sampled_indices: list[int],
+    pos_x: np.ndarray,
+    pos_y: np.ndarray,
+    pos_z: np.ndarray,
+    pitch_deg: np.ndarray,
+    yaw_deg: np.ndarray,
+    roll_deg: np.ndarray,
+    mm_per_pixel_x: float,
+    mm_per_pixel_z: float,
+    frame_size_gain: float,
+    voxel_size_mm: float,
+    max_grid_dim: int,
+    close_iterations: int,
+):
+    """
+    Warping geometrico: proietta i pixel foreground di ogni slice nel mondo 3D
+    usando posizione + orientazione, poi voxelizza in griglia isotropa.
+    """
+    if not masks_2d or not sampled_indices:
+        raise ValueError("Nessuna maschera disponibile per warping odometrico.")
+
+    h_px, w_px = masks_2d[0].shape
+    cx = (w_px - 1) * 0.5
+    cy = (h_px - 1) * 0.5
+    sx = float(mm_per_pixel_x) * float(frame_size_gain)
+    sy = float(mm_per_pixel_z) * float(frame_size_gain)
+
+    world_chunks = []
+    for local_i, frame_idx in enumerate(sampled_indices):
+        mask = masks_2d[local_i]
+        coords = np.argwhere(mask > 0)
+        if coords.size == 0:
+            continue
+
+        rows = coords[:, 0].astype(np.float64)
+        cols = coords[:, 1].astype(np.float64)
+        col_off = (cols - cx) * sx
+        row_off = (rows - cy) * sy
+
+        u, v, _ = _frame_basis_from_angles(
+            pitch_deg[frame_idx], yaw_deg[frame_idx], roll_deg[frame_idx]
+        )
+        origin = np.array(
+            [pos_x[frame_idx], pos_y[frame_idx], pos_z[frame_idx]],
+            dtype=np.float64,
+        )
+
+        world = origin[None, :] + col_off[:, None] * u[None, :] + row_off[:, None] * v[None, :]
+        world_chunks.append(world.astype(np.float32))
+
+    if not world_chunks:
+        raise ValueError("Warping odometrico: nessun punto foreground proiettato.")
+
+    world_points = np.concatenate(world_chunks, axis=0).astype(np.float64)
+    pmin = world_points.min(axis=0)
+    pmax = world_points.max(axis=0)
+    extent = np.maximum(pmax - pmin, 1e-6)
+
+    voxel = max(float(voxel_size_mm), 1e-3)
+    dims = np.ceil(extent / voxel).astype(int) + 3
+    max_dim = max(64, int(max_grid_dim))
+    if int(np.max(dims)) > max_dim:
+        scale = float(np.max(dims)) / float(max_dim)
+        voxel *= scale
+        dims = np.ceil(extent / voxel).astype(int) + 3
+        logging.info(f"Warping odometrico: voxel aumentato a {voxel:.4f} mm per limitare la griglia.")
+
+    nx, ny, nz = int(dims[0]), int(dims[1]), int(dims[2])
+    volume = np.zeros((nz, ny, nx), dtype=np.uint8)
+    origin = pmin - voxel
+
+    idx = np.floor((world_points - origin[None, :]) / voxel).astype(np.int64)
+    ix = np.clip(idx[:, 0], 0, nx - 1)
+    iy = np.clip(idx[:, 1], 0, ny - 1)
+    iz = np.clip(idx[:, 2], 0, nz - 1)
+    volume[iz, iy, ix] = 1
+
+    if close_iterations > 0:
+        volume = ndi.binary_closing(volume > 0, iterations=int(close_iterations)).astype(np.uint8)
+
+    return volume, (voxel, voxel, voxel), (float(origin[0]), float(origin[1]), float(origin[2]))
+
 def _align_mesh_longest_axis_to_x(mesh: pv.PolyData) -> pv.PolyData:
     """
     Ruota la mesh in modo che il suo asse principale (PCA) sia allineato all'asse X.
@@ -277,6 +414,11 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
     if surface_field not in {"binary", "sdf"}:
         logging.warning(f"Surface field non valido '{surface_field}', uso 'binary'.")
         surface_field = "binary"
+    odometry_warp_enabled = bool(cfg.get("odometry_warp_enabled", True))
+    odometry_warp_voxel_size_mm = float(cfg.get("odometry_warp_voxel_size_mm", 0.25))
+    odometry_warp_max_grid_dim = int(cfg.get("odometry_warp_max_grid_dim", 384))
+    odometry_warp_close_iterations = int(cfg.get("odometry_warp_close_iterations", 1))
+    odometry_spacing_max_ratio = float(cfg.get("odometry_spacing_max_ratio", 2.5))
     sdf_smoothing_sigma_frames = max(0.0, float(cfg.get("sdf_smoothing_sigma_frames", 1.4)))
     sdf_smoothing_sigma_y = max(0.0, float(cfg.get("sdf_smoothing_sigma_y", 1.0)))
     sdf_smoothing_sigma_x = max(0.0, float(cfg.get("sdf_smoothing_sigma_x", 1.0)))
@@ -361,6 +503,34 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
         raise ValueError("Nessun voxel foreground trovato nelle maschere per generare il volume 3D.")
 
     volume = np.stack(masks_2d, axis=0)  # (n_frames, h, w)
+    grid_spacing_xyz = None
+    grid_origin_xyz = (0.0, 0.0, 0.0)
+
+    if odometry_warp_enabled:
+        try:
+            volume, grid_spacing_xyz, grid_origin_xyz = _build_warped_volume_from_odometry(
+                masks_2d=masks_2d,
+                sampled_indices=sampled_indices,
+                pos_x=pos_x,
+                pos_y=pos_y,
+                pos_z=pos_z,
+                pitch_deg=pitch_deg,
+                yaw_deg=yaw_deg,
+                roll_deg=roll_deg,
+                mm_per_pixel_x=mm_per_pixel_x,
+                mm_per_pixel_z=mm_per_pixel_z,
+                frame_size_gain=frame_size_gain,
+                voxel_size_mm=odometry_warp_voxel_size_mm,
+                max_grid_dim=odometry_warp_max_grid_dim,
+                close_iterations=odometry_warp_close_iterations,
+            )
+            logging.info(
+                "Warping odometrico attivo: "
+                f"shape={volume.shape}, voxel={grid_spacing_xyz[0]:.4f}mm."
+            )
+        except Exception as exc:
+            logging.warning(f"Warping odometrico fallito, fallback a stack assiale: {exc}")
+            grid_spacing_xyz = None
 
     # Rimozione rumore 3D: mantiene le N componenti piu' grandi (non solo una),
     # con eventuale soglia minima in voxel.
@@ -415,22 +585,37 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
 
     n_frames, h_px, w_px = volume_scalar.shape
 
-    # Stima spacing lungo avanzamento sonda da traiettoria odometrica
-    if len(sampled_indices) > 1:
-        dx = np.diff(pos_x[sampled_indices])
-        dy = np.diff(pos_y[sampled_indices])
-        dz = np.diff(pos_z[sampled_indices])
-        step_mm = float(np.median(np.sqrt(dx * dx + dy * dy + dz * dz)))
-        if not np.isfinite(step_mm) or step_mm <= 0:
+    # Stima spacing lungo avanzamento sonda da traiettoria odometrica (legacy stack assiale).
+    if grid_spacing_xyz is None:
+        if len(sampled_indices) > 1:
+            dx = np.diff(pos_x[sampled_indices])
+            dy = np.diff(pos_y[sampled_indices])
+            dz = np.diff(pos_z[sampled_indices])
+            step_mm = float(np.median(np.sqrt(dx * dx + dy * dy + dz * dz)))
+            if not np.isfinite(step_mm) or step_mm <= 0:
+                step_mm = mm_per_pixel_z
+        else:
             step_mm = mm_per_pixel_z
-    else:
-        step_mm = mm_per_pixel_z
 
-    spacing = (step_mm, mm_per_pixel_z * frame_size_gain, mm_per_pixel_x * frame_size_gain)
+        inplane_mm = max(1e-6, float(min(mm_per_pixel_x, mm_per_pixel_z) * frame_size_gain))
+        max_step = inplane_mm * max(1.0, odometry_spacing_max_ratio)
+        if step_mm > max_step:
+            logging.info(
+                f"step_mm clamped da {step_mm:.4f} a {max_step:.4f} "
+                f"(ratio max {odometry_spacing_max_ratio:.2f}x in-plane)."
+            )
+            step_mm = max_step
+        grid_spacing_xyz = (
+            float(mm_per_pixel_x * frame_size_gain),
+            float(mm_per_pixel_z * frame_size_gain),
+            float(step_mm),
+        )
+
+    spacing = (grid_spacing_xyz[2], grid_spacing_xyz[1], grid_spacing_xyz[0])
     grid = pv.ImageData(
         dimensions=(w_px, h_px, n_frames),
         spacing=(spacing[2], spacing[1], spacing[0]),
-        origin=(0.0, 0.0, 0.0),
+        origin=grid_origin_xyz,
     )
     grid.point_data["values"] = volume_scalar.transpose(2, 1, 0).flatten(order="F")
 
