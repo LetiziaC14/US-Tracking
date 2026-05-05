@@ -3,6 +3,7 @@ import logging
 import sys
 import yaml
 import shutil
+import time
 from pathlib import Path
 
 # =====================================================================
@@ -34,11 +35,38 @@ def _clear_directory(directory: Path):
     """Svuota una directory mantenendo la directory stessa."""
     if not directory.exists():
         return
-    for item in directory.iterdir():
-        if item.is_dir():
-            shutil.rmtree(item)
-        else:
-            item.unlink()
+
+    def _remove_item_with_retries(item: Path, max_retries: int = 6):
+        for attempt in range(max_retries):
+            try:
+                if not item.exists():
+                    return
+                if item.is_dir():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+                return
+            except FileNotFoundError:
+                return
+            except PermissionError:
+                # Tipico su Windows quando file/cartelle sono temporaneamente lockati.
+                pass
+            except OSError as exc:
+                # WinError 145: directory not empty
+                # WinError 32: file in use
+                # WinError 5: access denied (transitorio)
+                if getattr(exc, "winerror", None) not in {145, 32, 5}:
+                    raise
+            time.sleep(0.15 * (attempt + 1))
+        raise OSError(f"Impossibile rimuovere '{item}' dopo {max_retries} tentativi.")
+
+    # Più passate per gestire file che appaiono durante la cancellazione.
+    for _ in range(4):
+        items = list(directory.iterdir())
+        if not items:
+            return
+        for item in items:
+            _remove_item_with_retries(item)
 
 def run_pipeline(trial_name: str, skip_acquisition: bool):
     # Caricamento della configurazione centralizzata
@@ -63,7 +91,7 @@ def run_pipeline(trial_name: str, skip_acquisition: bool):
     imu_csv = base_dir / "dati_sensore.csv"
     video_file = base_dir / "scansione_eco.avi"
     odom_csv = inter_dir / "odometria.csv"
-    frames_dir = inter_dir / "cvc"
+    frames_dir = inter_dir / "segmentation_frames"
     render_img = out_dir / "render_finale_3d.stl"
 
     logging.info(f"=== INIZIO PIPELINE PER: {trial_name} ===")

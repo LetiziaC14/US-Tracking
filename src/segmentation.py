@@ -13,6 +13,33 @@ from PIL import Image
 from torchvision import transforms
 
 
+def list_images(input_dir: Path) -> list[Path]:
+    images = sorted([p for p in input_dir.glob("*.png") if not p.name.endswith("_mask.png")])
+    if not images:
+        raise FileNotFoundError(f"No PNG images found in {input_dir}")
+    return images
+
+
+def build_transform(img_size: int):
+    return transforms.Compose(
+        [
+            transforms.Resize((img_size, img_size)),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
+        ]
+    )
+
+
+def threshold_kidney_mask_pil(img: Image.Image, blur_ksize: int = 5, thresh: int = 180) -> np.ndarray:
+    gray = np.array(img.convert("L"), dtype=np.uint8)
+    if blur_ksize and blur_ksize > 1:
+        if blur_ksize % 2 == 0:
+            blur_ksize += 1
+        gray = cv2.GaussianBlur(gray, (blur_ksize, blur_ksize), 0)
+    _, mask = cv2.threshold(gray, int(thresh), 255, cv2.THRESH_BINARY)
+    return mask.astype(np.uint8)
+
+
 def _repack_checkpoint_with_prefix(src_path: str) -> str:
     fd, fixed_path = tempfile.mkstemp(suffix=".pth")
     os.close(fd)
@@ -22,8 +49,7 @@ def _repack_checkpoint_with_prefix(src_path: str) -> str:
     ) as zout:
         for info in zin.infolist():
             data = zin.read(info.filename)
-            out_name = f"{root}/{info.filename}"
-            zout.writestr(out_name, data)
+            zout.writestr(f"{root}/{info.filename}", data)
     return fixed_path
 
 
@@ -42,17 +68,7 @@ def _load_checkpoint_robust(model_path: str, map_location: torch.device):
                 os.remove(fixed_path)
 
 
-def _build_transform(img_size: int):
-    return transforms.Compose(
-        [
-            transforms.Resize((img_size, img_size)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
-        ]
-    )
-
-
-def _load_model(model_path: Path, device: torch.device):
+def load_model(model_path: Path, device: torch.device):
     if not model_path.exists():
         raise FileNotFoundError(f"Model file not found: {model_path}")
 
@@ -75,49 +91,12 @@ def _load_model(model_path: Path, device: torch.device):
     return model
 
 
-def _predict_mask(model, x: torch.Tensor, device: torch.device) -> np.ndarray:
+def predict_mask(model, x: torch.Tensor, device: torch.device) -> np.ndarray:
     with torch.no_grad():
         logits = model(x.to(device))
         probs = torch.softmax(logits, dim=1)
         pred = torch.argmax(probs, dim=1)
     return pred.squeeze(0).cpu().numpy().astype(np.uint8)
-
-
-def _threshold_kidney_mask_pil(img: Image.Image, blur_ksize: int = 5, thresh: int = 180) -> np.ndarray:
-    gray = np.array(img.convert("L"), dtype=np.uint8)
-    if blur_ksize and blur_ksize > 1:
-        if blur_ksize % 2 == 0:
-            blur_ksize += 1
-        gray = cv2.GaussianBlur(gray, (blur_ksize, blur_ksize), 0)
-    _, mask = cv2.threshold(gray, int(thresh), 255, cv2.THRESH_BINARY)
-    return mask.astype(np.uint8)
-
-
-def _list_images(input_dir: Path):
-    images = sorted([p for p in input_dir.glob("*.png") if not p.name.endswith("_mask.png")])
-    if not images:
-        raise FileNotFoundError(f"No PNG images found in {input_dir}")
-    return images
-
-
-def _clip_crop_roi(crop_roi: Sequence[int], frame_shape: Tuple[int, int]) -> Optional[list]:
-    if not crop_roi or len(crop_roi) != 4:
-        return None
-
-    frame_h, frame_w = frame_shape
-    try:
-        y1, y2, x1, x2 = [int(v) for v in crop_roi]
-    except (TypeError, ValueError):
-        return None
-
-    y1 = max(0, min(y1, frame_h))
-    y2 = max(0, min(y2, frame_h))
-    x1 = max(0, min(x1, frame_w))
-    x2 = max(0, min(x2, frame_w))
-
-    if y2 <= y1 or x2 <= x1:
-        return None
-    return [y1, y2, x1, x2]
 
 
 def _extract_video_frames(video_file: Path, out_dir: Path) -> int:
@@ -155,12 +134,29 @@ def _resolve_input_frames_dir(video_file: Path, cfg: dict, output_dir: Path) -> 
     return extracted_dir
 
 
-def run_inference(video_file: Path, weights_path: str, output_dir: Path, config: dict) -> Path:
-    logging.info(f"Avvio segmentazione AI (stile prediction.ipynb) dal video: {video_file.name}")
+def _clip_crop_roi(crop_roi: Sequence[int], frame_shape: Tuple[int, int]) -> Optional[list[int]]:
+    if not crop_roi or len(crop_roi) != 4:
+        return None
 
+    frame_h, frame_w = frame_shape
+    try:
+        y1, y2, x1, x2 = [int(v) for v in crop_roi]
+    except (TypeError, ValueError):
+        return None
+
+    y1 = max(0, min(y1, frame_h))
+    y2 = max(0, min(y2, frame_h))
+    x1 = max(0, min(x1, frame_w))
+    x2 = max(0, min(x2, frame_w))
+
+    if y2 <= y1 or x2 <= x1:
+        return None
+    return [y1, y2, x1, x2]
+
+
+def run_inference(video_file: Path, weights_path: str, output_dir: Path, config: dict) -> Path:
     cfg = config.get("segmentation", {})
     device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
-
     img_size = int(cfg.get("image_size", 512))
     save_mode = str(cfg.get("save_mode", "binary")).strip().lower()
     target_class = int(cfg.get("target_class", 2))
@@ -172,16 +168,13 @@ def run_inference(video_file: Path, weights_path: str, output_dir: Path, config:
     crop_roi = cfg.get("crop_roi", None)
 
     if save_mode not in {"binary", "color"}:
-        logging.warning(f"save_mode non valido '{save_mode}', uso 'binary'.")
+        logging.warning("save_mode non valido '%s', uso 'binary'.", save_mode)
         save_mode = "binary"
 
     output_dir.mkdir(parents=True, exist_ok=True)
-
     input_dir = _resolve_input_frames_dir(video_file=video_file, cfg=cfg, output_dir=output_dir)
-    logging.info(f"Input frame directory: {input_dir}")
-    images = _list_images(input_dir)
+    images = list_images(input_dir)
 
-    # Crop manuale/da config applicato a tutti i frame input.
     applied_roi = None
     if crop_roi is not None:
         first_shape = np.array(Image.open(images[0]).convert("RGB")).shape[:2]
@@ -194,18 +187,16 @@ def run_inference(video_file: Path, weights_path: str, output_dir: Path, config:
         first_bgr = cv2.cvtColor(first_rgb, cv2.COLOR_RGB2BGR)
         window_name = "Seleziona Area (Premi SPAZIO o INVIO per confermare)"
         logging.info("Apertura finestra crop manuale...")
-        roi = cv2.selectROI(window_name, first_bgr, showCrosshair=True, fromCenter=False)
+        x, y, w, h = cv2.selectROI(window_name, first_bgr, showCrosshair=True, fromCenter=False)
         cv2.destroyWindow(window_name)
-        x, y, w, h = roi
         if w > 0 and h > 0:
             applied_roi = [int(y), int(y + h), int(x), int(x + w)]
-            logging.info(f"Crop manuale confermato: {applied_roi}")
+            logging.info("Crop manuale confermato: %s", applied_roi)
         else:
-            logging.warning("Nessun crop manuale selezionato. Procedo senza crop.")
-            applied_roi = applied_roi
+            logging.warning("Nessun crop manuale selezionato. Procedo senza crop manuale.")
 
-    transform = _build_transform(img_size)
-    model = None if use_threshold else _load_model(Path(weights_path), device)
+    transform = build_transform(img_size)
+    model = None if use_threshold else load_model(Path(weights_path), device)
 
     color_map = np.array(
         [
@@ -228,28 +219,28 @@ def run_inference(video_file: Path, weights_path: str, output_dir: Path, config:
         base = img_path.stem
 
         if use_threshold:
-            pred_bin = _threshold_kidney_mask_pil(
+            pred = threshold_kidney_mask_pil(
                 img, blur_ksize=threshold_blur_ksize, thresh=threshold_value
             )
-            mask_to_save = pred_bin
+            mask_to_save = pred
             pred_class = None
         else:
             x = transform(img).unsqueeze(0)
-            pred_class = _predict_mask(model, x, device)
+            pred_class = predict_mask(model, x, device)
             if save_mode == "color":
                 mask_to_save = color_map[pred_class]
             else:
-                mask_to_save = ((pred_class == target_class).astype(np.uint8) * 255)
+                mask_to_save = (pred_class == target_class).astype(np.uint8) * 255
 
         out_path = output_dir / f"{base}_pred_mask.png"
         Image.fromarray(mask_to_save).save(out_path)
 
-        if save_class_map and (pred_class is not None):
+        if save_class_map and pred_class is not None:
             class_path = output_dir / f"{base}_pred_class.png"
             Image.fromarray(pred_class.astype(np.uint8)).save(class_path)
 
         if (idx + 1) % 50 == 0:
-            logging.info(f"Elaborati {idx + 1}/{len(images)} frame...")
+            logging.info("Elaborati %s/%s frame...", idx + 1, len(images))
 
-    logging.info(f"Segmentazione completata. Salvate {len(images)} maschere in {output_dir}.")
+    logging.info("Segmentazione completata. Salvate %s maschere in %s.", len(images), output_dir)
     return output_dir
