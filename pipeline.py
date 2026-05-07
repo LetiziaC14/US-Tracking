@@ -19,7 +19,7 @@ if str(ROOT_DIR) not in sys.path:
 # =====================================================================
 # 2. IMPORT DEI MODULI DELLA PIPELINE
 # =====================================================================
-from src import acquisition, odometry, segmentation, visualization
+from src import acquisition, odometry, preprocessing, segmentation, visualization
 
 # Configurazione globale del logger
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s: %(message)s')
@@ -91,7 +91,9 @@ def run_pipeline(trial_name: str, skip_acquisition: bool):
     imu_csv = base_dir / "dati_sensore.csv"
     video_file = base_dir / "scansione_eco.avi"
     odom_csv = inter_dir / "odometria.csv"
+    raw_frames_dir = inter_dir / "raw_frames"
     frames_dir = inter_dir / "segmentation_frames"
+    preprocessing_dir = inter_dir / "preprocessing_frames"
     render_img = out_dir / "render_finale_3d.stl"
 
     logging.info(f"=== INIZIO PIPELINE PER: {trial_name} ===")
@@ -118,8 +120,26 @@ def run_pipeline(trial_name: str, skip_acquisition: bool):
             config=config
         )
 
-        # FASE 3: AI Segmentazione (Video -> Maschere PNG)
-        logging.info("Estrazione e segmentazione frame AI in corso...")
+        # FASE 3: Estrazione frame dal video di acquisizione
+        logging.info("Estrazione frame grezzi dal video di acquisizione...")
+        segmentation.extract_video_frames(
+            video_file=video_file,
+            out_dir=raw_frames_dir,
+        )
+
+        # FASE 3.1: Preprocessing dei frame grezzi
+        logging.info("Preprocessing in corso...")
+        preprocessing.run_preprocessing(
+            input_dir=raw_frames_dir,
+            output_dir=preprocessing_dir,
+            config=config["preprocessing"]
+        )
+
+        # Assicuriamo che la segmentazione usi i frame preprocessati
+        config["segmentation"]["input_frames_dir"] = str(preprocessing_dir)
+
+        # FASE 4: AI Segmentazione (Preprocessed Frames -> Maschere PNG)
+        logging.info("Segmentazione AI in corso sui frame preprocessati...")
         segmentation.run_inference(
             video_file=video_file,
             weights_path=ROOT_DIR / config["segmentation"]["weights_path"],
@@ -127,7 +147,7 @@ def run_pipeline(trial_name: str, skip_acquisition: bool):
             config=config
         )
 
-        # FASE 4: Costruzione e Rendering Scena 3D
+        # FASE 5: Costruzione e Rendering Scena 3D
         logging.info("Generazione ambiente 3D...")
         visualization.render_3d(
             aligned_csv=odom_csv, 

@@ -117,6 +117,15 @@ def _extract_video_frames(video_file: Path, out_dir: Path) -> int:
     return count
 
 
+def extract_video_frames(video_file: Path, out_dir: Path) -> int:
+    """
+    Estrae i frame da un file video e li salva in out_dir
+    come PNG sequenziali (frame_0000.png, ...).
+    Restituisce il numero di frame estratti.
+    """
+    return _extract_video_frames(video_file, out_dir)
+
+
 def _resolve_input_frames_dir(video_file: Path, cfg: dict, output_dir: Path) -> Path:
     configured_dir = cfg.get("input_frames_dir")
     if configured_dir:
@@ -134,26 +143,6 @@ def _resolve_input_frames_dir(video_file: Path, cfg: dict, output_dir: Path) -> 
     return extracted_dir
 
 
-def _clip_crop_roi(crop_roi: Sequence[int], frame_shape: Tuple[int, int]) -> Optional[list[int]]:
-    if not crop_roi or len(crop_roi) != 4:
-        return None
-
-    frame_h, frame_w = frame_shape
-    try:
-        y1, y2, x1, x2 = [int(v) for v in crop_roi]
-    except (TypeError, ValueError):
-        return None
-
-    y1 = max(0, min(y1, frame_h))
-    y2 = max(0, min(y2, frame_h))
-    x1 = max(0, min(x1, frame_w))
-    x2 = max(0, min(x2, frame_w))
-
-    if y2 <= y1 or x2 <= x1:
-        return None
-    return [y1, y2, x1, x2]
-
-
 def run_inference(video_file: Path, weights_path: str, output_dir: Path, config: dict) -> Path:
     cfg = config.get("segmentation", {})
     device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
@@ -164,8 +153,8 @@ def run_inference(video_file: Path, weights_path: str, output_dir: Path, config:
     use_threshold = bool(cfg.get("use_threshold", False))
     threshold_value = int(cfg.get("threshold_value", 140))
     threshold_blur_ksize = int(cfg.get("threshold_blur_ksize", 5))
-    manual_crop = bool(cfg.get("manual_crop", False))
-    crop_roi = cfg.get("crop_roi", None)
+    # Il crop spaziale viene già applicato nel preprocessing:
+    # qui usiamo integralmente i frame preprocessati, senza ulteriori ROI.
 
     if save_mode not in {"binary", "color"}:
         logging.warning("save_mode non valido '%s', uso 'binary'.", save_mode)
@@ -174,26 +163,7 @@ def run_inference(video_file: Path, weights_path: str, output_dir: Path, config:
     output_dir.mkdir(parents=True, exist_ok=True)
     input_dir = _resolve_input_frames_dir(video_file=video_file, cfg=cfg, output_dir=output_dir)
     images = list_images(input_dir)
-
-    applied_roi = None
-    if crop_roi is not None:
-        first_shape = np.array(Image.open(images[0]).convert("RGB")).shape[:2]
-        applied_roi = _clip_crop_roi(crop_roi, first_shape)
-        if applied_roi is None:
-            logging.warning("crop_roi da config non valida. Ignoro il crop da config.")
-
-    if manual_crop:
-        first_rgb = np.array(Image.open(images[0]).convert("RGB"))
-        first_bgr = cv2.cvtColor(first_rgb, cv2.COLOR_RGB2BGR)
-        window_name = "Seleziona Area (Premi SPAZIO o INVIO per confermare)"
-        logging.info("Apertura finestra crop manuale...")
-        x, y, w, h = cv2.selectROI(window_name, first_bgr, showCrosshair=True, fromCenter=False)
-        cv2.destroyWindow(window_name)
-        if w > 0 and h > 0:
-            applied_roi = [int(y), int(y + h), int(x), int(x + w)]
-            logging.info("Crop manuale confermato: %s", applied_roi)
-        else:
-            logging.warning("Nessun crop manuale selezionato. Procedo senza crop manuale.")
+    logging.info("Segmentazione: uso frame così come arrivano dal preprocessing (nessun crop aggiuntivo).")
 
     transform = build_transform(img_size)
     model = None if use_threshold else load_model(Path(weights_path), device)
@@ -209,13 +179,6 @@ def run_inference(video_file: Path, weights_path: str, output_dir: Path, config:
 
     for idx, img_path in enumerate(images):
         img = Image.open(img_path).convert("RGB")
-        if applied_roi:
-            arr = np.array(img)
-            clipped_roi = _clip_crop_roi(applied_roi, arr.shape[:2])
-            if clipped_roi:
-                y1, y2, x1, x2 = clipped_roi
-                arr = arr[y1:y2, x1:x2]
-                img = Image.fromarray(arr).convert("RGB")
         base = img_path.stem
 
         if use_threshold:

@@ -28,11 +28,16 @@ odometry:
   rimuovi_bias_medio_pitch: false
   compensa_deriva_yaw: true
 
+# 3.1. Parametri Preprocessing
+preprocessing:
+  crop_box: [108, 238, 272, 494]
+  target_size: [512, 512]
+
 # 4. Parametri Modello di Segmentazione
 # ------------------------------------------
 segmentation:
   # Inserisci qui il path corretto per la tua macchina
-  weights_path: "models/segmentation_weights.pth"
+  weights_path: "models/best_model_segformer_dualLoss2_torch.pth"
   input_frames_dir: null            # Se null usa automaticamente data/01_raw/<trial>/frames_<video_stem>
   image_size: 512                   # La risoluzione (512x512) usata nel tuo USDataset
   device: "cpu"
@@ -43,7 +48,7 @@ segmentation:
   threshold_value: 140
   threshold_blur_ksize: 5
   save_preview_mask: false          # Se true, salva anche *_pred_mask_vis.png
-  manual_crop: true
+  manual_crop: false
   crop_roi: null
   auto_crop: false
   auto_crop_sample_frames: 24

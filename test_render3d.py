@@ -31,7 +31,7 @@ def main():
     print("Se la finestra video non si apre, cambia 'camera_index' da 1 a 0 nel codice.")
     print("Premi 'q' sulla finestra video in caso di emergenza per forzare l'uscita.\n")
     odom_csv = Path("data\\02_intermediate\\scansione_rene_5\\odometria.csv")
-    frames_dir = Path("data\\02_intermediate\\scansione_rene_5\\cvc")
+    frames_dir = Path("cvc")
     render_img = Path("test_output\\render_finale_3d.stl")
     # Avviamo la funzione nuda e cruda
     visualization.render_3d(
