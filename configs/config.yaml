@@ -68,6 +68,7 @@ visualization:
   step_frame: 1
   max_angle_step_deg: 4.0
   trim_edges: 8
+  open_tail_slices: 0
   
   # Gestione Rollio
   no_roll: false
@@ -89,6 +90,7 @@ visualization:
   stl_rotate_x_deg: -90.0
   stl_pin_start_extremity_y_to_zero: true
   stl_extremity_slice_ratio: 0.02
+  stl_open_final_mm: 2.0
   stl_pin_z_min_to_zero: true
   stl_pin_yz_min_to_zero: false
   stl_smoothing_method: taubin

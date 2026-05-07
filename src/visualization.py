@@ -339,6 +339,38 @@ def _pin_start_extremity_y_to_zero(mesh: pv.PolyData, x_slice_ratio: float = 0.0
     out.points = shifted.astype(np.float32)
     return out
 
+
+def _open_mesh_final_extremity_x(mesh: pv.PolyData, cut_mm: float) -> pv.PolyData:
+    """
+    Apre l'estremita' finale (lato x massimo) rimuovendo una coda di spessore cut_mm.
+    Questo crea un bordo aperto stabile anche quando marching/smoothing tendono a richiudere.
+    """
+    if mesh.n_points < 3:
+        return mesh
+    cut = float(cut_mm)
+    if not np.isfinite(cut) or cut <= 0.0:
+        return mesh
+
+    xmin, xmax, ymin, ymax, zmin, zmax = mesh.bounds
+    if (xmax - xmin) <= 1e-6:
+        return mesh
+
+    x_keep_max = float(xmax - cut)
+    if x_keep_max <= xmin + 1e-6:
+        logging.warning(
+            "stl_open_final_mm troppo grande (%.3f): salto apertura estremita' finale.", cut
+        )
+        return mesh
+
+    clipped = mesh.clip_box(
+        bounds=(xmin, x_keep_max, ymin, ymax, zmin, zmax),
+        invert=False,
+    )
+    if clipped.n_points == 0:
+        logging.warning("Apertura estremita' finale non applicata: clip ha prodotto mesh vuota.")
+        return mesh
+    return clipped.extract_surface().triangulate()
+
 def _pick_angle_columns(df: pd.DataFrame):
     pitch_col = "Pitch_corr_deg" if "Pitch_corr_deg" in df.columns else "Pitch_deg"
     roll_col = "Roll_corr_deg" if "Roll_corr_deg" in df.columns else "Roll_deg"
@@ -382,6 +414,7 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
     frame_size_gain = cfg.get("frame_size_gain", 1.0)
     mesh_opacity = cfg.get("mesh_opacity", 0.85)
     trim_edges = max(0, int(cfg.get("trim_edges", 8)))
+    open_tail_slices = max(0, int(cfg.get("open_tail_slices", 0)))
     frame_glob = cfg.get("frame_glob", "*_pred_mask.png")
     off_screen = cfg.get("off_screen_rendering", True) # Default True per pipeline
     components_to_keep = max(1, int(cfg.get("components_to_keep", 2)))
@@ -404,6 +437,7 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
     stl_rotate_x_deg = float(cfg.get("stl_rotate_x_deg", 0.0))
     stl_pin_start_extremity_y_to_zero = bool(cfg.get("stl_pin_start_extremity_y_to_zero", True))
     stl_extremity_slice_ratio = float(cfg.get("stl_extremity_slice_ratio", 0.02))
+    stl_open_final_mm = max(0.0, float(cfg.get("stl_open_final_mm", 0.0)))
     stl_pin_z_min_to_zero = bool(cfg.get("stl_pin_z_min_to_zero", True))
     stl_pin_yz_min_to_zero = bool(cfg.get("stl_pin_yz_min_to_zero", True))
     volume_smoothing_enabled = bool(cfg.get("volume_smoothing_enabled", False))
@@ -545,6 +579,13 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
             keep_labels = valid_sorted[:components_to_keep]
             keep_mask = np.isin(labels, keep_labels)
             volume = keep_mask.astype(np.uint8)
+
+    # Opzionale: forza l'apertura dell'estremita' finale azzerando le ultime N slice.
+    if open_tail_slices > 0:
+        tail_n = min(open_tail_slices, volume.shape[0])
+        if tail_n > 0:
+            volume[-tail_n:, :, :] = 0
+            logging.info(f"Apertura estremita' finale: azzerate le ultime {tail_n} slice del volume.")
     if surface_field == "sdf":
         fg = volume > 0
         dist_out = ndi.distance_transform_edt(~fg)
@@ -704,6 +745,14 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
             logging.info(
                 "Posizionamento STL applicato: ymin=0, zmin=0 "
                 f"(xmin={b[0]:.2f}, xmax={b[1]:.2f})."
+            )
+
+        if stl_open_final_mm > 0.0:
+            mesh_to_save = _open_mesh_final_extremity_x(mesh_to_save, stl_open_final_mm)
+            b = mesh_to_save.bounds
+            logging.info(
+                "Apertura estremita' finale STL applicata: "
+                f"cut={stl_open_final_mm:.2f}mm (xmax finale={b[1]:.2f})."
             )
 
         mesh_to_save.save(str(output_image))
