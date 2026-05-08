@@ -1,4 +1,5 @@
 import logging
+import shutil
 import sys
 from pathlib import Path
 
@@ -371,6 +372,191 @@ def _open_mesh_final_extremity_x(mesh: pv.PolyData, cut_mm: float) -> pv.PolyDat
         return mesh
     return clipped.extract_surface().triangulate()
 
+
+def _resolve_texture_path(path_value: str | None, root_dir: Path) -> Path | None:
+    if not path_value:
+        return None
+    p = Path(path_value)
+    if not p.is_absolute():
+        p = root_dir / p
+    return p
+
+
+def _parse_hex_color(color_value: str | None, fallback_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)) -> tuple[float, float, float]:
+    if not color_value:
+        return fallback_rgb
+    raw = str(color_value).strip()
+    if raw.startswith("#"):
+        raw = raw[1:]
+    if len(raw) != 6:
+        logging.warning(f"Colore esadecimale non valido '{color_value}', uso fallback.")
+        return fallback_rgb
+    try:
+        r = int(raw[0:2], 16) / 255.0
+        g = int(raw[2:4], 16) / 255.0
+        b = int(raw[4:6], 16) / 255.0
+        return (float(r), float(g), float(b))
+    except ValueError:
+        logging.warning(f"Colore esadecimale non valido '{color_value}', uso fallback.")
+        return fallback_rgb
+
+
+def _compute_planar_uv(points: np.ndarray, uv_plane: str) -> np.ndarray:
+    if points.size == 0:
+        return np.empty((0, 2), dtype=np.float32)
+    if uv_plane == "xy":
+        a = points[:, 0]
+        b = points[:, 1]
+    elif uv_plane == "yz":
+        a = points[:, 1]
+        b = points[:, 2]
+    else:  # default "xz"
+        a = points[:, 0]
+        b = points[:, 2]
+
+    a_min, a_max = float(np.min(a)), float(np.max(a))
+    b_min, b_max = float(np.min(b)), float(np.max(b))
+    da = max(a_max - a_min, 1e-9)
+    db = max(b_max - b_min, 1e-9)
+    u = (a - a_min) / da
+    v = (b - b_min) / db
+    return np.column_stack([u, v]).astype(np.float32)
+
+
+def _write_textured_obj(
+    mesh: pv.PolyData,
+    obj_path: Path,
+    color_tex_path: Path | None = None,
+    base_color_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    normal_tex_path: Path | None = None,
+    roughness_tex_path: Path | None = None,
+    uv_plane: str = "xz",
+):
+    mesh_tri = mesh.extract_surface().triangulate()
+    points = np.asarray(mesh_tri.points, dtype=np.float64)
+    if points.shape[0] < 3:
+        raise ValueError("Mesh troppo piccola per export texturizzato.")
+
+    faces = np.asarray(mesh_tri.faces, dtype=np.int64)
+    if faces.size == 0:
+        raise ValueError("Mesh senza facce triangolari per export texturizzato.")
+    faces = faces.reshape(-1, 4)
+    if not np.all(faces[:, 0] == 3):
+        raise ValueError("Sono supportate solo facce triangolari.")
+    tri = faces[:, 1:]
+    uv = _compute_planar_uv(points, uv_plane=uv_plane)
+
+    obj_path.parent.mkdir(parents=True, exist_ok=True)
+    mtl_path = obj_path.with_suffix(".mtl")
+
+    color_dst = None
+    if color_tex_path is not None:
+        color_dst = obj_path.parent / color_tex_path.name
+        if color_tex_path.resolve() != color_dst.resolve():
+            shutil.copy2(color_tex_path, color_dst)
+    normal_dst = None
+    roughness_dst = None
+    if normal_tex_path:
+        normal_dst = obj_path.parent / normal_tex_path.name
+        if normal_tex_path.resolve() != normal_dst.resolve():
+            shutil.copy2(normal_tex_path, normal_dst)
+    if roughness_tex_path:
+        roughness_dst = obj_path.parent / roughness_tex_path.name
+        if roughness_tex_path.resolve() != roughness_dst.resolve():
+            shutil.copy2(roughness_tex_path, roughness_dst)
+
+    with open(mtl_path, "w", encoding="utf-8") as mtl_f:
+        mtl_f.write("newmtl vessel_material\n")
+        mtl_f.write("Ka 1.0000 1.0000 1.0000\n")
+        mtl_f.write(f"Kd {base_color_rgb[0]:.4f} {base_color_rgb[1]:.4f} {base_color_rgb[2]:.4f}\n")
+        mtl_f.write("Ks 0.0500 0.0500 0.0500\n")
+        mtl_f.write("Ns 64.0000\n")
+        mtl_f.write("illum 2\n")
+        if color_dst is not None:
+            mtl_f.write(f"map_Kd {color_dst.name}\n")
+        if normal_dst is not None:
+            # Alcuni viewer usano map_Bump, altri bump.
+            mtl_f.write(f"map_Bump {normal_dst.name}\n")
+            mtl_f.write(f"bump {normal_dst.name}\n")
+        if roughness_dst is not None:
+            # Estensione PBR supportata da diversi viewer OBJ moderni.
+            mtl_f.write(f"map_Pr {roughness_dst.name}\n")
+
+    with open(obj_path, "w", encoding="utf-8") as obj_f:
+        obj_f.write(f"mtllib {mtl_path.name}\n")
+        obj_f.write("o vessel_mesh\n")
+        for x, y, z in points:
+            obj_f.write(f"v {x:.6f} {y:.6f} {z:.6f}\n")
+        for u, v in uv:
+            obj_f.write(f"vt {u:.6f} {v:.6f}\n")
+        obj_f.write("usemtl vessel_material\n")
+        for i0, i1, i2 in tri:
+            # OBJ e' 1-based; riuso indice vertice per vt.
+            a = int(i0) + 1
+            b = int(i1) + 1
+            c = int(i2) + 1
+            obj_f.write(f"f {a}/{a} {b}/{b} {c}/{c}\n")
+
+
+def _write_textured_glb(
+    mesh: pv.PolyData,
+    glb_path: Path,
+    color_tex_path: Path | None = None,
+    base_color_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    normal_tex_path: Path | None = None,
+    roughness_tex_path: Path | None = None,
+    uv_plane: str = "xz",
+):
+    try:
+        import importlib
+        from PIL import Image
+    except ImportError as exc:
+        raise RuntimeError(
+            "Export GLB richiede 'trimesh' e 'Pillow'. "
+            "Installa con: pip install trimesh Pillow"
+        ) from exc
+    trimesh = importlib.import_module("trimesh")
+
+    mesh_tri = mesh.extract_surface().triangulate()
+    points = np.asarray(mesh_tri.points, dtype=np.float64)
+    if points.shape[0] < 3:
+        raise ValueError("Mesh troppo piccola per export GLB.")
+
+    faces = np.asarray(mesh_tri.faces, dtype=np.int64)
+    if faces.size == 0:
+        raise ValueError("Mesh senza facce triangolari per export GLB.")
+    faces = faces.reshape(-1, 4)
+    if not np.all(faces[:, 0] == 3):
+        raise ValueError("Sono supportate solo facce triangolari per export GLB.")
+    tri = faces[:, 1:]
+    uv = _compute_planar_uv(points, uv_plane=uv_plane)
+
+    base_color_tex = None
+    if color_tex_path is not None:
+        base_color_tex = Image.open(color_tex_path).convert("RGB")
+    normal_tex = None
+    roughness_tex = None
+    if normal_tex_path is not None:
+        normal_tex = Image.open(normal_tex_path).convert("RGB")
+    if roughness_tex_path is not None:
+        roughness_tex = Image.open(roughness_tex_path).convert("L")
+
+    material = trimesh.visual.material.PBRMaterial(
+        baseColorTexture=base_color_tex,
+        baseColorFactor=[base_color_rgb[0], base_color_rgb[1], base_color_rgb[2], 1.0],
+        normalTexture=normal_tex,
+        metallicFactor=0.0,
+        roughnessFactor=1.0 if roughness_tex is not None else 0.6,
+        metallicRoughnessTexture=roughness_tex,
+    )
+    visual = trimesh.visual.texture.TextureVisuals(uv=uv, material=material)
+    tri_mesh = trimesh.Trimesh(vertices=points, faces=tri, visual=visual, process=False)
+
+    glb_path.parent.mkdir(parents=True, exist_ok=True)
+    glb_bytes = trimesh.exchange.gltf.export_glb(tri_mesh)
+    with open(glb_path, "wb") as glb_f:
+        glb_f.write(glb_bytes)
+
 def _pick_angle_columns(df: pd.DataFrame):
     pitch_col = "Pitch_corr_deg" if "Pitch_corr_deg" in df.columns else "Pitch_deg"
     roll_col = "Roll_corr_deg" if "Roll_corr_deg" in df.columns else "Roll_deg"
@@ -440,6 +626,20 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
     stl_open_final_mm = max(0.0, float(cfg.get("stl_open_final_mm", 0.0)))
     stl_pin_z_min_to_zero = bool(cfg.get("stl_pin_z_min_to_zero", True))
     stl_pin_yz_min_to_zero = bool(cfg.get("stl_pin_yz_min_to_zero", True))
+    textured_export_enabled = bool(cfg.get("textured_export_enabled", False))
+    textured_export_format = str(cfg.get("textured_export_format", "obj")).strip().lower()
+    if textured_export_format not in {"obj", "glb"}:
+        logging.warning(f"Formato textured export non valido '{textured_export_format}', uso 'obj'.")
+        textured_export_format = "obj"
+    texture_uv_plane = str(cfg.get("texture_uv_plane", "xz")).strip().lower()
+    if texture_uv_plane not in {"xy", "xz", "yz"}:
+        logging.warning(f"texture_uv_plane non valido '{texture_uv_plane}', uso 'xz'.")
+        texture_uv_plane = "xz"
+    texture_color_hex = str(cfg.get("texture_color_hex", "#ffffff")).strip()
+    base_color_rgb = _parse_hex_color(texture_color_hex, fallback_rgb=(1.0, 1.0, 1.0))
+    texture_color_path = _resolve_texture_path(cfg.get("texture_color_path", None), Path(__file__).resolve().parent.parent)
+    texture_normal_path = _resolve_texture_path(cfg.get("texture_normal_path", None), Path(__file__).resolve().parent.parent)
+    texture_roughness_path = _resolve_texture_path(cfg.get("texture_roughness_path", None), Path(__file__).resolve().parent.parent)
     volume_smoothing_enabled = bool(cfg.get("volume_smoothing_enabled", False))
     volume_smoothing_sigma_frames = max(0.0, float(cfg.get("volume_smoothing_sigma_frames", 1.0)))
     volume_smoothing_sigma_y = max(0.0, float(cfg.get("volume_smoothing_sigma_y", 0.8)))
@@ -757,6 +957,41 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
 
         mesh_to_save.save(str(output_image))
         logging.info(f"Mesh 3D salvata in STL: {output_image}")
+        if textured_export_enabled:
+            if texture_color_path is not None and not texture_color_path.exists():
+                logging.warning(f"texture_color_path non trovato: {texture_color_path}. Uso solo texture_color_hex.")
+                texture_color_path = None
+            if texture_normal_path is not None and not texture_normal_path.exists():
+                logging.warning(f"texture_normal_path non trovato: {texture_normal_path}. Ignoro normal map.")
+                texture_normal_path = None
+            if texture_roughness_path is not None and not texture_roughness_path.exists():
+                logging.warning(f"texture_roughness_path non trovato: {texture_roughness_path}. Ignoro roughness map.")
+                texture_roughness_path = None
+            textured_out = output_image.with_name(f"{output_image.stem}_textured.{textured_export_format}")
+            try:
+                if textured_export_format == "glb":
+                    _write_textured_glb(
+                        mesh=mesh_to_save,
+                        glb_path=textured_out,
+                        color_tex_path=texture_color_path,
+                        base_color_rgb=base_color_rgb,
+                        normal_tex_path=texture_normal_path,
+                        roughness_tex_path=texture_roughness_path,
+                        uv_plane=texture_uv_plane,
+                    )
+                else:
+                    _write_textured_obj(
+                        mesh=mesh_to_save,
+                        obj_path=textured_out,
+                        color_tex_path=texture_color_path,
+                        base_color_rgb=base_color_rgb,
+                        normal_tex_path=texture_normal_path,
+                        roughness_tex_path=texture_roughness_path,
+                        uv_plane=texture_uv_plane,
+                    )
+                logging.info(f"Mesh texturizzata salvata: {textured_out}")
+            except Exception as exc:
+                logging.warning(f"Export texturizzato fallito: {exc}")
         return output_image
 
     # Fallback: rendering immagine per output non STL (es. PNG).

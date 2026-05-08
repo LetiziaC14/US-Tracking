@@ -67,6 +67,46 @@ def find_crop_coordinates(input_dir: Path):
     else:
         print(f"\n✅ COPY THIS TO CONFIG -> CROP_BOX = [{y}, {y+h}, {x}, {x+w}]")
 
+
+def select_manual_crop_box(input_dir: Path):
+    """
+    Opens the first frame and lets the user select an ROI.
+    Returns crop box as [y1, y2, x1, x2] or None if cancelled.
+    """
+    files = get_sorted_files(input_dir)
+    if not files:
+        print(f"Error: No PNG images found in {input_dir}")
+        return None
+
+    first_file = files[0]
+    frame = read_image(first_file)
+    if frame is None:
+        print(f"Error: Could not read first image: {first_file}")
+        return None
+
+    print("--- MANUAL CROP ---")
+    print(f"Reference frame: {os.path.basename(first_file)}")
+    print("Draw ROI and press ENTER/SPACE to confirm. ESC to cancel.")
+
+    vis_frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+    x, y, w, h = cv2.selectROI(
+        "Manual Crop - Select ROI",
+        vis_frame,
+        showCrosshair=True,
+        fromCenter=False
+    )
+    cv2.destroyAllWindows()
+
+    if w == 0 or h == 0:
+        print("Manual crop cancelled.")
+        return None
+
+    y1 = int(y)
+    y2 = int(y + h)
+    x1 = int(x)
+    x2 = int(x + w)
+    return [y1, y2, x1, x2]
+
 def run_preprocessing(input_dir: Path, output_dir: Path, config: dict):
     os.makedirs(output_dir, exist_ok=True)
     crop_box = config.get("crop_box", None)

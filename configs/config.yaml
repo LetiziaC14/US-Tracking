@@ -11,7 +11,7 @@ project:
 acquisition:
   host: "0.0.0.0"      
   port: 4210           
-  camera_index: 1    # Tempo massimo di attesa per lo START prima di interrompere
+  camera_index: 0    # Tempo massimo di attesa per lo START prima di interrompere
 
 # 2. Parametri di Acquisizione e Sincronizzazione
 # ------------------------------------------
@@ -32,6 +32,7 @@ odometry:
 preprocessing:
   crop_box: [108, 238, 272, 494]
   target_size: [512, 512]
+  manual_crop: false
 
 # 4. Parametri Modello di Segmentazione
 # ------------------------------------------
@@ -49,13 +50,6 @@ segmentation:
   threshold_blur_ksize: 5
   save_preview_mask: false          # Se true, salva anche *_pred_mask_vis.png
   manual_crop: false
-  crop_roi: null
-  auto_crop: false
-  auto_crop_sample_frames: 24
-  auto_crop_intensity_ratio: 0.25
-  auto_crop_min_threshold: 5.0
-  auto_crop_margin_px: 8
-  auto_crop_min_size_ratio: 0.25
 
 # 5. Visualizzazione e Rendering 3D
 # ------------------------------------------
@@ -84,7 +78,7 @@ visualization:
   frame_glob: "*_pred_mask.png"
   background_class_value: 255       # Maschera binaria: foreground nero (0), background bianco (255)
   binary_foreground_class: 0        # Se maschera raw binaria: foreground = classe 0 (blue)
-  binary_foreground_rgb: [0, 0, 255]# Se maschera vis binaria: foreground = blu
+  binary_foreground_rgb: [0, 0, 255] #Se maschera vis binaria: foreground = blu
   stl_smoothing_enabled: true
   stl_align_longest_axis_to_x: true
   stl_rotate_x_deg: -90.0
@@ -101,6 +95,13 @@ visualization:
   stl_smoothing_feature_smoothing: true
   stl_smoothing_edge_angle: 120.0
   stl_smoothing_feature_angle: 120.0
+  textured_export_enabled: true
+  textured_export_format: glb
+  texture_uv_plane: xz
+  texture_color_hex: "#662229"
+  texture_color_path: null
+  texture_normal_path: "C:\\Users\\letiz\\Documents\\Huvant\\US-Tracking\\textures\\Right_Renal_Artery_normal.png"
+  texture_roughness_path: "C:\\Users\\letiz\\Documents\\Huvant\\US-Tracking\\textures\\Right_Renal_Artery_roughness.png"
   volume_smoothing_enabled: true
   volume_smoothing_sigma_frames: 1.6
   volume_smoothing_sigma_y: 0.9

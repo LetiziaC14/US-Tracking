@@ -129,10 +129,24 @@ def run_pipeline(trial_name: str, skip_acquisition: bool):
 
         # FASE 3.1: Preprocessing dei frame grezzi
         logging.info("Preprocessing in corso...")
+        preprocessing_config = dict(config["preprocessing"])
+        manual_crop_enabled = preprocessing_config.get(
+            "manual_crop",
+            config.get("segmentation", {}).get("manual_crop", False)
+        )
+
+        if manual_crop_enabled:
+            logging.info("manual_crop=true: seleziona il crop manuale sul primo frame.")
+            selected_crop_box = preprocessing.select_manual_crop_box(raw_frames_dir)
+            if selected_crop_box is None:
+                raise RuntimeError("Crop manuale annullato o non valido.")
+            preprocessing_config["crop_box"] = selected_crop_box
+            logging.info(f"Crop manuale applicato a tutti i frame: {selected_crop_box}")
+
         preprocessing.run_preprocessing(
             input_dir=raw_frames_dir,
             output_dir=preprocessing_dir,
-            config=config["preprocessing"]
+            config=preprocessing_config
         )
 
         # Assicuriamo che la segmentazione usi i frame preprocessati

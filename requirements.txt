@@ -13,6 +13,7 @@ Pillow>=9.0.0
 
 # --- Visualizzazione 3D ---
 pyvista>=0.38.0
+trimesh>=4.0.0
 
 # --- Deep Learning (AI) ---
 # NOTA: Per il supporto GPU (CUDA), installare PyTorch tramite il comando ufficiale
