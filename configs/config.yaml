@@ -32,7 +32,7 @@ odometry:
 preprocessing:
   crop_box: [108, 238, 272, 494]
   target_size: [512, 512]
-  manual_crop: false
+  manual_crop: true
 
 # 4. Parametri Modello di Segmentazione
 # ------------------------------------------

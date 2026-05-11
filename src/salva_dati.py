@@ -8,7 +8,7 @@ sock.bind((UDP_IP, UDP_PORT))
 
 print(f"Server avviato. In attesa di dati sulla porta {UDP_PORT}...")
 
-with open("scansioni_prova/dati_sonda_01.csv", "a") as f:
+with open("data\\scansioni_prova\\dati_sonda_01.csv", "a") as f:
     # Scrivi intestazione se il file è nuovo
     f.write("Tempo_ms,Pitch_deg,Roll_deg,Yaw_deg,Ax_g,Ay_g,Az_g\n")
     try:

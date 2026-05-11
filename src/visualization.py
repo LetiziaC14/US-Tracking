@@ -506,6 +506,8 @@ def _write_textured_glb(
     normal_tex_path: Path | None = None,
     roughness_tex_path: Path | None = None,
     uv_plane: str = "xz",
+    unit_scale: float = 1.0,
+    blender_axis_fix: bool = False,
 ):
     try:
         import importlib
@@ -529,6 +531,23 @@ def _write_textured_glb(
     if not np.all(faces[:, 0] == 3):
         raise ValueError("Sono supportate solo facce triangolari per export GLB.")
     tri = faces[:, 1:]
+
+    scale = float(unit_scale)
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise ValueError(f"unit_scale non valido per export GLB: {unit_scale}")
+    if abs(scale - 1.0) > 1e-12:
+        points = points * scale
+
+    # glTF e' Y-up; Blender internamente e' Z-up e applica conversione in import.
+    # Questa pre-rotazione (+90° su X) compensa il comportamento del loader Blender
+    # così il GLB appare orientato come lo STL importato nello stesso scene setup.
+    if blender_axis_fix:
+        t = np.deg2rad(90.0)
+        c = float(np.cos(t))
+        s = float(np.sin(t))
+        r = np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]], dtype=np.float64)
+        points = points @ r.T
+
     uv = _compute_planar_uv(points, uv_plane=uv_plane)
 
     base_color_tex = None
@@ -640,6 +659,13 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
     texture_color_path = _resolve_texture_path(cfg.get("texture_color_path", None), Path(__file__).resolve().parent.parent)
     texture_normal_path = _resolve_texture_path(cfg.get("texture_normal_path", None), Path(__file__).resolve().parent.parent)
     texture_roughness_path = _resolve_texture_path(cfg.get("texture_roughness_path", None), Path(__file__).resolve().parent.parent)
+    textured_glb_unit_scale = float(cfg.get("textured_glb_unit_scale", 0.001))
+    textured_glb_blender_axis_fix = bool(cfg.get("textured_glb_blender_axis_fix", True))
+    if not np.isfinite(textured_glb_unit_scale) or textured_glb_unit_scale <= 0.0:
+        logging.warning(
+            f"textured_glb_unit_scale non valido '{textured_glb_unit_scale}', uso 0.001."
+        )
+        textured_glb_unit_scale = 0.001
     volume_smoothing_enabled = bool(cfg.get("volume_smoothing_enabled", False))
     volume_smoothing_sigma_frames = max(0.0, float(cfg.get("volume_smoothing_sigma_frames", 1.0)))
     volume_smoothing_sigma_y = max(0.0, float(cfg.get("volume_smoothing_sigma_y", 0.8)))
@@ -978,6 +1004,8 @@ def render_3d(aligned_csv: Path, frames_dir: Path, output_image: Path, config: d
                         normal_tex_path=texture_normal_path,
                         roughness_tex_path=texture_roughness_path,
                         uv_plane=texture_uv_plane,
+                        unit_scale=textured_glb_unit_scale,
+                        blender_axis_fix=textured_glb_blender_axis_fix,
                     )
                 else:
                     _write_textured_obj(
