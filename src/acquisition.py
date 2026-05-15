@@ -55,11 +55,49 @@ def run_acquisition(output_csv: Path, output_video: Path, host: str, port: int, 
         logging.info("[UDP] Thread terminato.")
 
     def thread_acquisizione_video():
-        cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 720)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 576)
-        
-        if not cap.isOpened():
+        # Parametri di robustezza stream video.
+        warmup_seconds = 1.2
+        warmup_discard_frames = 40
+        max_consecutive_read_failures = 40
+        max_consecutive_dark_frames = 30
+        dark_mean_threshold = 12.0
+        dark_std_threshold = 8.0
+        reopen_cooldown_s = 0.35
+
+        def _frame_is_unusable(frame) -> bool:
+            if frame is None:
+                return True
+            if frame.ndim == 3:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            else:
+                gray = frame
+            mean, std = cv2.meanStdDev(gray)
+            mean_v = float(mean[0][0])
+            std_v = float(std[0][0])
+            return mean_v < dark_mean_threshold and std_v < dark_std_threshold
+
+        def _open_capture():
+            cap_local = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+            cap_local.set(cv2.CAP_PROP_FRAME_WIDTH, 720)
+            cap_local.set(cv2.CAP_PROP_FRAME_HEIGHT, 576)
+            cap_local.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+            if not cap_local.isOpened():
+                return None
+
+            # Warm-up: lascia stabilizzare il grabber e scarta i primi frame.
+            deadline = time.time() + warmup_seconds
+            discarded = 0
+            while time.time() < deadline or discarded < warmup_discard_frames:
+                ret, _ = cap_local.read()
+                if ret:
+                    discarded += 1
+                else:
+                    time.sleep(0.01)
+            return cap_local
+
+        cap = _open_capture()
+        if cap is None:
             logging.error(f"[Video] Impossibile aprire la scheda all'indice {camera_index}.")
             is_running.clear()
             return
@@ -69,6 +107,8 @@ def run_acquisition(output_csv: Path, output_video: Path, host: str, port: int, 
         fourcc = cv2.VideoWriter_fourcc(*'XVID')
         out_video = None
         stato_precedente_registrazione = False
+        consecutive_read_failures = 0
+        consecutive_dark_frames = 0
         
         # Log dei tempi video (salvato nella stessa cartella dell'output video)
         log_tempi_path = output_video.with_name("log_tempi_video.csv")
@@ -83,7 +123,38 @@ def run_acquisition(output_csv: Path, output_video: Path, host: str, port: int, 
                 timestamp_frame = time.time()
                 
                 if not ret:
+                    consecutive_read_failures += 1
+                    if consecutive_read_failures >= max_consecutive_read_failures:
+                        logging.warning("[Video] Troppi read falliti consecutivi. Riapertura stream...")
+                        cap.release()
+                        time.sleep(reopen_cooldown_s)
+                        cap = _open_capture()
+                        consecutive_read_failures = 0
+                        consecutive_dark_frames = 0
+                        if cap is None:
+                            logging.error("[Video] Riapertura stream fallita.")
+                            is_running.clear()
+                            break
                     continue
+
+                consecutive_read_failures = 0
+
+                if _frame_is_unusable(frame):
+                    consecutive_dark_frames += 1
+                    if consecutive_dark_frames >= max_consecutive_dark_frames:
+                        logging.warning("[Video] Frame neri/sbiaditi persistenti. Riapertura stream...")
+                        cap.release()
+                        time.sleep(reopen_cooldown_s)
+                        cap = _open_capture()
+                        consecutive_dark_frames = 0
+                        consecutive_read_failures = 0
+                        if cap is None:
+                            logging.error("[Video] Riapertura stream fallita.")
+                            is_running.clear()
+                            break
+                    continue
+                else:
+                    consecutive_dark_frames = 0
 
                 registrando_ora = is_recording.is_set()
 
